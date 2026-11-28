@@ -969,6 +969,9 @@ SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='zhuli_memory_ite
 
 **版本号只 +1**（16→17），`DB_VERSION` 只在 `InboxDatabase.kt` 改一处。**不写 `PRAGMA user_version`**（X-6）。
 
+> **勘误（2026-11-28）：本表假设 C1-B1 与 C1-B3 一次交付，版本 17 一步到位。实际分两批交付后，17 一步到位会让 `onUpgrade` 无法表达"建表做过、迁移没做"的中间态——B1-1B 只升到 17 建结构而 `MemoryMigrator` 未落地时，`upgradeSteps` 没有 17 分支，库会被标成 17 却一张新表都没有，且 B1-3 再无法触发 `onUpgrade`。
+> 因此版本语义拆为：**17 = 结构就绪（B1-1B）／18 = 数据就绪（B1-3）**，B1-3 的迁移挂 `if (oldVersion < 18)`。详见 `批次C1-B1B_开工方案.md` §5.3。
+
 **三个建表入口的职责边界（D-7 的核心，任何一处写反都会让旧表复活或让核心表缺失）**：
 
 | 入口 | 允许建 | 禁止建 | 理由 |
