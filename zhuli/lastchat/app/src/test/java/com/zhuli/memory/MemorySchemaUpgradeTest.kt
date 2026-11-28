@@ -136,27 +136,41 @@ class MemorySchemaUpgradeTest {
      * 为什么单列一条：行数与索引只能证明"数据还在、索引还在"，证明不了"列没被偷偷改过"——
      * 比如某次升级给 `inbox` 加了一列却忘了给默认值，行数照样对得上，结构其实已经漂移。
      *
-     * 路径：走真实 `onUpgrade(16,17)`（经 helper 打开），**不用 `onOpen` 去"补齐"** ——
-     * `onOpen` 里的 `ensureColumns` 会自动加列，拿它验结构等于自证。
+     * 路径（2026-11-28 修正）：**不经过 `SQLiteOpenHelper` 打开数据库**。
+     * 用 `openOrCreateDatabase` 拿到普通可写连接，只调 `onUpgrade(16,17)`，全程**不触发 `onOpen`**。
+     *
+     * 为什么必须绕开 `onOpen`：`onOpen` 里的 `ensureColumns` 会给旧表自动补列 ——
+     * 如果走 helper 打开，一个"升级时漏建了某列"的缺陷会被 `ensureColumns` 悄悄补上，
+     * 测出来反而是"结构一致"，等于自证。这条测试要的是**只看 `onUpgrade` 做了什么**。
+     *
+     * 附属断言：`onUpgrade` 跑完后 `user_version` 仍是 16 —— 证明版本推进是 helper 的职责，
+     * 同时反向确认"上面读到的结构确实来自 onUpgrade，而不是 helper 打开时顺手补的"。
+     *
      * 新建的 6 张 `zhuli_memory_*` 不在对照范围（它们本来就是升级产物）。
      */
     @Test
     fun `升级前后 15 张旧表的列结构逐一不变`() {
         buildFullV16Db()
 
-        val pre = ctx.openOrCreateDatabase(dbName, Context.MODE_PRIVATE, null)
-        val before = v16Tables.associateWith { columnsOf(pre, it) }
-        pre.close()
+        // 一个普通可写连接，只用来"看"库：不经过 SQLiteOpenHelper，
+        // 因此不会触发 onCreate / onUpgrade / onOpen 中的任何一个。
+        val raw = ctx.openOrCreateDatabase(dbName, Context.MODE_PRIVATE, null)
 
+        // 1) 升级前快照
+        val before = v16Tables.associateWith { columnsOf(raw, it) }
         assertEquals("快照应覆盖全部 15 张旧表", 15, before.size)
         for ((t, cols) in before) assertTrue("表 $t 在升级前就没有列，对照没有意义", cols.isNotEmpty())
+        assertEquals("前置：升级前 user_version 应为 16", 16, userVersion(raw))
 
-        val upgraded = InboxDatabase(ctx)
-        val r = upgraded.readableDatabase
+        // 2) 只调 onUpgrade(16,17)，**不经过 helper 打开**，因此 onOpen 的
+        //    ensureColumns 不会参与 —— 否则它自动补列会把"结构漂移"掩盖成"结构一致"。
+        val helper = InboxDatabase(ctx)
+        helper.onUpgrade(raw, 16, 17)
 
+        // 3) 在**同一个连接**上重读并逐表逐列比对
         for (t in v16Tables) {
             val b = before.getValue(t)
-            val a = columnsOf(r, t)
+            val a = columnsOf(raw, t)
             assertEquals("表 $t 的列数变了（升级前 ${b.size} / 升级后 ${a.size}）", b.size, a.size)
             for (i in b.indices) {
                 assertEquals(
@@ -165,7 +179,13 @@ class MemorySchemaUpgradeTest {
                 )
             }
         }
-        upgraded.close()
+
+        // 4) onUpgrade 本身不推进版本（版本由 SQLiteOpenHelper 在回调返回后设置）。
+        //    这条同时证明：下面看到的表结构确实由 onUpgrade 产生，而不是"helper 打开时顺手补的"。
+        assertEquals("onUpgrade 不应自行推进 user_version", 16, userVersion(raw))
+
+        raw.close()
+        helper.close()
     }
 
     // ==================== R1：事务保护 ====================

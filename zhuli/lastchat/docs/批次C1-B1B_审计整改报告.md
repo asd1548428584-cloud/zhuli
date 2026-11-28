@@ -247,7 +247,7 @@ JAVA_HOME="C:/Program Files/Android/Android Studio/jbr" ./gradlew --no-daemon \
 
 ## 9. F1 / F2 审批状态
 
-> 2026-11-28 23:0x 修正：本节原写"待负责人裁定"，与事实不符。负责人**已明确批准**两项调整。
+> 2026-11-28 修正（R4）：本节原写"待负责人裁定"，与事实不符。负责人**已明确批准**两项调整。
 > 现状是"**已批准，尚未实施**"——批准的是阶段边界，不是"现在已经做完"。
 
 ### F1｜FTS 阶段归属 —— **已批准调整，尚未实施，等 B1-3**
@@ -336,7 +336,7 @@ grep -n "DB_VERSION = " zhuli/lastchat/app/src/main/java/com/zhuli/core/InboxDat
 | 本轮开始 HEAD | `4051078eb8e988aacd7a42125e9261e67555c35d` |
 | 本轮开始工作区 | 干净（仅 `?? Temp/`） |
 | 远端 `master`（开始时实测） | `4051078eb8e988aacd7a42125e9261e67555c35d`，本地追踪引用一致 |
-| 本轮结束 HEAD | 本报告所在的提交，`git log --oneline -1` 可查（提交说明：`docs(c1b): B1-1B 整改收尾 R4/R5/R6`） |
+| 本轮结束 HEAD | **`826396fb8dd6fa5babc3b98ec98a3db433357ba8`**（`docs(c1b): B1-1B 整改收尾 R4/R5/R6`） |
 | 本轮是否改动生产代码 | **否**（详见 §12.7） |
 
 ### 12.2 Git 提交与推送状态（R5 核实结果）
@@ -367,24 +367,34 @@ grep -n "DB_VERSION = " zhuli/lastchat/app/src/main/java/com/zhuli/core/InboxDat
 
 ### 12.4 R6：v16 旧表列结构对照
 
-**方法**（`升级前后 15 张旧表的列结构逐一不变`）：
+**方法**（`升级前后 15 张旧表的列结构逐一不变`，2026-11-28 修正为**直接调 `onUpgrade`**）：
 
 ```
 buildFullV16Db()                                  // 真实 v16 DDL 建库，version=16
-pre = openOrCreateDatabase(...)                   // 直接拿句柄，不经 helper
+raw = openOrCreateDatabase(...)                   // 普通可写连接，不经 helper → 不触发任何回调
 before = 15 张表 × PRAGMA table_info               // 升级前快照（cid/name/type/notnull/dflt_value/pk）
-pre.close()
-upgraded = InboxDatabase(ctx)                     // 走真实 onUpgrade(16,17)
-after = 15 张表 × PRAGMA table_info                // 升级后重读
+assert 前置 user_version == 16
+InboxDatabase(ctx).onUpgrade(raw, 16, 17)         // 只调 onUpgrade，不经 helper 打开
+after = 15 张表 × PRAGMA table_info                // 在同一个连接上重读
 逐表比列数 → 逐列比 6 个字段，失败信息带表名+列序号+前后值
+assert onUpgrade 后 user_version 仍为 16           // 版本推进是 helper 的职责
+raw.close()
 ```
+
+**为什么必须绕开 `onOpen`（本项修正的原因）**：`onOpen` 里的 `ensureColumns` 会给旧表自动补列。
+若用 `InboxDatabase(ctx).readableDatabase` 打开，"升级时漏建了某列"这个缺陷会被 `ensureColumns`
+悄悄补上，测出来反而是"结构一致"——**等于用结论证明结论**。
+现在全程不进入 helper 的生命周期，看到的只有 `onUpgrade` 自己做的事。
+
+**附属断言的作用**：`onUpgrade` 跑完后 `user_version` 仍是 16，既证明版本推进归 helper，
+也反向确认"上面读到的结构确实来自 `onUpgrade`"，而不是某个 helper 回调顺手补的。
+
+**保留的对照关系**：完整 helper 升级流程（`完整 v16 库升级到 v17 …` 两条）**原样保留**，
+它们验的是"真实用户升级路径"（`onUpgrade` + `onOpen` 都参与）；本条验的是"`onUpgrade` 单独的效果"。
+两条互补，不互相替代。
 
 **为什么单独一条而不并进现有用例**：行数与索引只能证明"数据还在、索引还在"，证明不了"列没被改过"。
 例如给 `inbox` 加了一列又忘了给默认值，行数照样对得上，结构已经漂移。
-
-**为什么不用 `onOpen`**：`onOpen` 里的 `ensureColumns` 会自动补列，拿它验结构等于自证。
-本条走 helper 的完整打开流程会同时触发 `onUpgrade` 和 `onOpen`，但 `onOpen` 只补"缺失的列"——
-如果升级真的改了列，本条会因为前后不一致而红；如果 `onOpen` 补了列，同样会红。两种漂移都拦得住。
 
 **覆盖的 15 张旧表**（一张不漏）：
 `inbox`、`chat_log`、`reminders`、`ledger`、`cloud_log`、`skills`、`embeddings`、`source_rule`、
@@ -432,4 +442,50 @@ git diff --stat 4051078 -- zhuli/lastchat/app/src/main
 
 ---
 
-**本报告不代表 B1-1B 最终验收通过，也不授权进入 B1-2 / B1-3 / B4。等待负责人与独立复核。**
+## 13. R6 测试路径修正（最终定点修正）
+
+### 13.1 改了什么
+
+| 项 | 修正前 | 修正后 |
+|---|---|---|
+| 打开方式 | `InboxDatabase(ctx).readableDatabase` | `ctx.openOrCreateDatabase(...)` 普通可写连接 |
+| 生命周期 | 触发 `onUpgrade` **和** `onOpen` | **只调 `onUpgrade(raw, 16, 17)`**，全程不进入 helper 生命周期 |
+| `ensureColumns` | 可能自动补列，把漂移掩盖成"一致" | 不参与本测试 |
+| 版本断言 | 无 | 新增：`onUpgrade` 后 `user_version` **仍为 16** |
+
+**原因**：原实现走 helper 打开，`onUpgrade` 与 `onOpen` 都会跑。虽然"列被改/列被补"都能测出来，
+但**无法区分是 `onUpgrade` 改的还是 `onOpen` 补的** —— 而任务要求的是"只看 `onUpgrade` 做了什么"。
+本轮按此修正。
+
+### 13.2 保留的测试（六条，断言语义一字未改）
+
+1. `完整 v16 库升级到 v17 旧表旧索引与存量数据全部保留`
+2. `完整 v16 库升级后 6 张新表齐全且全空`
+3. `onUpgrade 的 17 分支独立建表 不依赖 onOpen 自愈`
+4. `onOpen 自愈也会建结构 故打开后对比无法证明 onUpgrade 生效`
+5. `事务开启失败时升级不留任何副作用`
+6. `升级中途 DDL 失败时整体回滚 版本仍为 16 且旧数据完好`
+
+### 13.3 测试结果
+
+```
+JAVA_HOME="C:/Program Files/Android/Android Studio/jbr" ./gradlew --no-daemon \
+  :app:testDevDebugUnitTest -x :app:buildWebUi -x :speech:downloadSherpaOnnxAar
+```
+
+**44 套件 / 373 例 / 0 失败 / 0 错误 / 0 跳过 / BUILD SUCCESSFUL**；
+`MemorySchemaUpgradeTest` 仍 6 条。
+
+### 13.4 本轮 HEAD 与范围
+
+| 项 | 值 |
+|---|---|
+| 本轮开始 HEAD | `826396fb8dd6fa5babc3b98ec98a3db433357ba8` |
+| 本轮结束 HEAD | 本报告所在的提交，`git log --oneline -1` 可查 |
+| 修改文件 | **2 个**：`MemorySchemaUpgradeTest.kt`、本报告 |
+| 生产代码变化 | **无**（`git diff 826396f -- app/src/main` 为空） |
+| `DB_VERSION` | 仍 **17** |
+
+---
+
+**本报告不代表 B1-1B 最终验收通过，也不授权进入 B1-2 / B1-3 / B4。等待负责人独立复核。**
