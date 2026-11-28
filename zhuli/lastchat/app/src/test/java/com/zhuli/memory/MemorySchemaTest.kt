@@ -163,6 +163,72 @@ class MemorySchemaTest {
         upgraded.close()
     }
 
+    // ---------------- 路径 2b：独立证明 onUpgrade 分支（防止被 onOpen 掩盖） ----------------
+
+    /**
+     * 直接调 `onUpgrade(16,17)`，**绕开 `onOpen`**。
+     *
+     * 为什么需要这条：上面那条"用 helper 打开 → 检查有 6 张表"是**弱断言**。
+     * `onOpen` 里也会 `ensureStructure`，所以即使 `upgradeSteps` 漏了 `oldVersion < 17` 分支，
+     * 打开后表照样在 —— 测试会绿，bug 会活。这条把 `onOpen` 排除在外：
+     * 用 `openOrCreateDatabase` 直接拿 db 句柄（不经过 helper，因此不触发任何回调），
+     * 手工调 `onUpgrade`，再看表是否有。若 17 分支缺失，这里必然红。
+     */
+    @Test
+    fun `onUpgrade 的 17 分支独立建表 不依赖 onOpen 自愈`() {
+        buildV16Db()
+
+        val raw = ctx.openOrCreateDatabase(dbName, Context.MODE_PRIVATE, null)
+        // 前置：此刻一张 v17 表都不该有，否则无法证明后面出现的是 onUpgrade 建的
+        for (t in MemorySchema.BASE_TABLES) {
+            assertFalse("前置失败：$t 已存在，本测试无法证明 onUpgrade 的作用", tableExists(raw, t))
+        }
+
+        val helper = InboxDatabase(ctx)   // 只构造，不访问 database → 不触发 onCreate/onUpgrade/onOpen
+        helper.onUpgrade(raw, 16, 17)     // 只跑升级分支
+
+        for (t in MemorySchema.BASE_TABLES) {
+            assertTrue("onUpgrade 未建表（17 分支可能缺失）：$t", tableExists(raw, t))
+        }
+        for (i in MemorySchema.NORMAL_INDEXES + MemorySchema.UNIQUE_INDEXES) {
+            assertTrue("onUpgrade 未建索引：$i", indexExists(raw, i))
+        }
+        // 存量数据仍要在（这条分支只建结构，不碰旧行）
+        assertEquals(2, count(raw, "inbox"))
+        assertEquals(2, count(raw, "zhuli_fact"))
+        // onUpgrade 不自己写 user_version（由 SQLiteOpenHelper 负责），版本应仍为 16。
+        // 这条同时钉住"版本推进"与"建表"的责任分工，防止有人在 onUpgrade 里手动 setVersion。
+        assertEquals("onUpgrade 不应自己推进版本号", 16, userVersion(raw))
+
+        raw.close()
+        helper.close()
+    }
+
+    /**
+     * 盲区说明：`onOpen` 的自愈也会建出全部结构。
+     *
+     * 这条断言"盲区存在"，作用有两个：
+     * 1. 解释上面那条弱断言为什么不能单独作为证据；
+     * 2. 若将来有人删掉 `onOpen` 的自愈，这里会红，提醒重新评估"升级测试是否变得更可信"。
+     */
+    @Test
+    fun `onOpen 自愈也会建结构 故打开后对比无法证明 onUpgrade 生效`() {
+        buildV16Db()
+        val raw = ctx.openOrCreateDatabase(dbName, Context.MODE_PRIVATE, null)
+
+        val helper = InboxDatabase(ctx)
+        helper.onOpen(raw)                // 只调 onOpen，完全不碰 onUpgrade
+
+        for (t in MemorySchema.BASE_TABLES) {
+            assertTrue("onOpen 自愈应能建出 $t（这正是弱断言的成因）", tableExists(raw, t))
+        }
+        // 版本号没动过 —— 证明"有表"与"版本已推进"是两件事
+        assertEquals(16, userVersion(raw))
+
+        raw.close()
+        helper.close()
+    }
+
     // ---------------- 路径 3：幂等 ----------------
 
     @Test
