@@ -129,6 +129,45 @@ class MemorySchemaUpgradeTest {
         upgraded.close()
     }
 
+    /**
+     * 旧表**列结构**对照（R6）：升级前用 `PRAGMA table_info` 快照 15 张旧表，
+     * 升级后重读并逐表逐列比较 `cid / name / type / notnull / dflt_value / pk`。
+     *
+     * 为什么单列一条：行数与索引只能证明"数据还在、索引还在"，证明不了"列没被偷偷改过"——
+     * 比如某次升级给 `inbox` 加了一列却忘了给默认值，行数照样对得上，结构其实已经漂移。
+     *
+     * 路径：走真实 `onUpgrade(16,17)`（经 helper 打开），**不用 `onOpen` 去"补齐"** ——
+     * `onOpen` 里的 `ensureColumns` 会自动加列，拿它验结构等于自证。
+     * 新建的 6 张 `zhuli_memory_*` 不在对照范围（它们本来就是升级产物）。
+     */
+    @Test
+    fun `升级前后 15 张旧表的列结构逐一不变`() {
+        buildFullV16Db()
+
+        val pre = ctx.openOrCreateDatabase(dbName, Context.MODE_PRIVATE, null)
+        val before = v16Tables.associateWith { columnsOf(pre, it) }
+        pre.close()
+
+        assertEquals("快照应覆盖全部 15 张旧表", 15, before.size)
+        for ((t, cols) in before) assertTrue("表 $t 在升级前就没有列，对照没有意义", cols.isNotEmpty())
+
+        val upgraded = InboxDatabase(ctx)
+        val r = upgraded.readableDatabase
+
+        for (t in v16Tables) {
+            val b = before.getValue(t)
+            val a = columnsOf(r, t)
+            assertEquals("表 $t 的列数变了（升级前 ${b.size} / 升级后 ${a.size}）", b.size, a.size)
+            for (i in b.indices) {
+                assertEquals(
+                    "表 $t 第 ${i + 1} 列结构差异：升级前=${b[i]} 升级后=${a[i]}",
+                    b[i], a[i],
+                )
+            }
+        }
+        upgraded.close()
+    }
+
     // ==================== R1：事务保护 ====================
 
     /**
@@ -318,6 +357,36 @@ class MemorySchemaUpgradeTest {
     }
 
     // ==================== 工具 ====================
+
+    /** `PRAGMA table_info` 的六列快照。字段名与 SQLite 返回列一一对应。 */
+    private data class ColumnInfo(
+        val cid: Int,
+        val name: String,
+        val type: String,
+        val notnull: Int,
+        val dfltValue: String?,
+        val pk: Int,
+    )
+
+    /** 取整张表的列结构（顺序即 `cid` 顺序）。 */
+    private fun columnsOf(db: SQLiteDatabase, table: String): List<ColumnInfo> {
+        val out = ArrayList<ColumnInfo>()
+        db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    ColumnInfo(
+                        cid = c.getInt(0),
+                        name = c.getString(1) ?: "",
+                        type = c.getString(2) ?: "",
+                        notnull = c.getInt(3),
+                        dfltValue = if (c.isNull(4)) null else c.getString(4),
+                        pk = c.getInt(5),
+                    )
+                )
+            }
+        }
+        return out
+    }
 
     private fun tableExists(db: SQLiteDatabase, name: String) =
         db.rawQuery(
