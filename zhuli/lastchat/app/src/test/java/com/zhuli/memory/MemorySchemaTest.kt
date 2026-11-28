@@ -14,17 +14,25 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 /**
- * v17 结构层（B1-1B）的真实 SQLite 验收。
+ * v17 **结构层**的真实 SQLite 验收（B1-1B）。
  *
- * 覆盖三条路径，缺一条都不能算过：
- * 1. **新装**（version=0 → `onCreate`）：6 表 + 15 索引，且**没有** `zhuli_fact`（D-7）；
+ * 覆盖四条路径，缺一条都不能算过：
+ * 1. **新装**（version=0 → `onCreate`）：6 张 `zhuli_memory_*` 基表 + 15 个索引；
+ *    `zhuli_fact` 在过渡期**仍会被创建且为空** —— 原 D-7 的"v17 起不再建"已延期到 B4
+ *    （负责人 2026-11-28 裁定 F2：MemoryRepo 重写前停建会让 ingest 全部 `no such table`）。
  * 2. **v16 → v17 升级**（`onUpgrade(16,17)`）：6 表 + 15 索引，且**保留** `zhuli_fact` 与旧数据；
- * 3. **幂等**：连续打开三次，表与索引数量不变。
+ * 3. **`onUpgrade` 分支独立可证**：绕开 `onOpen` 直接调升级，见
+ *    `onUpgrade 的 17 分支独立建表 不依赖 onOpen 自愈`；
+ * 4. **幂等**：连续打开三次，表与索引数量不变。
  *
- * 为什么必须有第 2 条：`upgradeSteps` 里如果漏了 `if (oldVersion < 17)` 分支，
+ * 为什么必须有第 3 条：`upgradeSteps` 里如果漏了 `if (oldVersion < 17)` 分支，
  * `onUpgrade` 会"什么也不做"地成功返回，helper 照样把 `user_version` 推到 17 ——
  * 结果就是**版本号到了、表一张没有**，而且 B1-3 再也触发不了 onUpgrade。
- * 这个 bug 不会报错，只会让记忆功能在升级用户身上静默失效，所以必须用真实升级库盯住。
+ * 更麻烦的是 `onOpen` 的自愈会把这些表补回来，所以"打开后检查有表"根本证明不了
+ * `onUpgrade` 生效，必须单独绕开 `onOpen` 验一次。
+ *
+ * 分工：本文件管**结构正确性与幂等**；升级事务的失败路径与完整 v16 夹具在
+ * `MemorySchemaUpgradeTest`（R1/R2 整改时新增）。
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = com.zhuli.testutil.PlainTestApp::class)

@@ -716,23 +716,28 @@ class InboxDatabase(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // T-E1 / D9：整个升级过程放在**一个事务**里。任何一步失败（ALTER 失败、DDL 不支持…）
+        // T-E1 / D9：整个升级过程必须在**一个事务**里。任何一步失败（ALTER 失败、DDL 不支持…）
         // 就整体回滚，库停在旧版本；宁可这次打不开、也不能留一个"半套字段"的库给后面慢慢崩。
-        var began = false
+        //
+        // 2026-11-28 修复：原实现把 beginTransaction 包在 try/catch 里，失败只记日志、
+        // 然后**在没有事务的情况下继续跑 upgradeSteps** —— 一旦中途失败就是"改了一半且无法回滚"，
+        // 比直接失败严重得多。现在开事务失败就抛，升级步骤一律在有事务保护的前提下执行。
+        // 结构：beginTransaction 放在 try 之前，它自己失败时不会进入 finally，因此不会 end 一个没开的事务。
+        backupBeforeMigration(oldVersion)
+        db.beginTransaction()
         try {
-            // 迁移前先留一份原库：即使事务回滚，也给用户留个"升之前长什么样"的对照
-            backupBeforeMigration(oldVersion)
-            began = try { db.beginTransaction(); true } catch (t: Throwable) {
-                Log.w(TAG, "beginTransaction failed, upgrade runs without transaction", t); false
-            }
             upgradeSteps(db, oldVersion, newVersion)
-            if (began) db.setTransactionSuccessful()
+            db.setTransactionSuccessful()
         } catch (t: Throwable) {
             lastMigrationError = "v$oldVersion→v$newVersion：${t.message ?: t.javaClass.simpleName}"
             Log.e(TAG, "迁移失败，已回滚（库仍为 v$oldVersion）", t)
             throw t
         } finally {
-            if (began) try { db.endTransaction() } catch (t: Throwable) { Log.w(TAG, "endTransaction", t) }
+            try {
+                db.endTransaction()
+            } catch (t: Throwable) {
+                Log.w(TAG, "endTransaction", t)
+            }
         }
     }
 
