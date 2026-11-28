@@ -179,7 +179,10 @@ v2 把 HEAD 写成 `6a66c1e`（C1-A 交付），那是 v1/v2 写作时的 HEAD�
 | 分支 | `master` | `git rev-parse --abbrev-ref HEAD` |
 | 工作区 | 干净，只有未跟踪的 `Temp/` | `git status --porcelain` → `?? Temp/` |
 | 线性历史 | C0 → C0.1 → C0.2 → C1-A → C1-B v1 → v2 → v3 → v4，无 merge、无 amend、无 rebase | `git log --graph --oneline` |
-| 已推送 | **否**（本地仓库） | `git status -sb` 无 upstream |
+| 已推送 | **是**（2026-11-27 起已推送至 `origin/master`） | 本节写作时（v4，2026-11-27 03:0x）记录为"否（本地仓库）"，该判断已失效；当前 `master` 与 `origin/master` 同 SHA |
+
+> **本节是 v4 写作时的快照，其中"当前 HEAD"一类会动的值已过时**。v4.2.1 定稿后实际提交为 `08b17c1`；
+> 之后的提交全部是报告文档。查实时基线请用 `git rev-parse HEAD`，不要引用本节。
 
 提交链（近 8 个，v4 写作时）：
 

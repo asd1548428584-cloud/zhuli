@@ -14,7 +14,9 @@
 
 ## 状态
 
-- **已通过**：编译、`:app:testDevDebugUnitTest` **27 套件 / 219 例全绿**、Z70 Ultra 真机覆盖安装、
+- **已通过**：编译、`:app:testDevDebugUnitTest` **40 套件 / 331 例全绿**（2026-11-25 21:41 的 XML
+  统计：`tests=331 / failures=0 / errors=0 / skipped=0`；219 例是 11-24 v16 验收时的历史值）、
+  Z70 Ultra 真机覆盖安装、
   DB v15→v16 迁移（779 条存量短信 0 丢失）、隐私闸门与采集链路真机验证。证据见 `CURRENT_STATE.md`。
 - **未真机验证**：Agent 任务端到端（adb 无法注入中文）、云端工具调用、Gemma 语义检索、24h 后台浸泡。
   JVM/Robolectric 层已覆盖，但不宣称真机通过。
@@ -28,14 +30,21 @@
 .
 ├── CURRENT_STATE.md      # 唯一权威状态（版本/DB/验收证据/未验证项）
 ├── DECISIONS.md          # 技术决策与取舍记录
-├── NEXT_STEP.md          # 下一批待办（2026-11-23 起以 docs/规划 为准）
+├── NEXT_STEP.md          # 历史待办（已停在 2026-11-24，当前阶段见 reports/README.md）
 ├── BLOCKERS.md           # 阻塞项与外部依赖
 ├── SESSION_LOG.md        # 逐轮工作日志
 ├── docs/                 # 需求、选型、规划、审核包、技术资料库
 ├── docs/archive/         # 历史版本：V1.0/V1.1/V2.0 计划、11-19 与 11-20 交接包
+├── reports/              # 批次审查 / 核验 / 审计报告（索引与当前阶段见 reports/README.md）
 ├── fixtures/             # 测试夹具与评测脚本（备份演练、隐私闸门、检索基线）
 └── zhuli/lastchat/       # Android 工程，构建入口在这里
+    ├── docs/             # 产品设计文档：C0/C0.1/C0.2 记忆架构、C1-A FTS 验证、C1-B 实施方案
+    └── app/ …            # 见下方模块说明
 ```
+
+> **接手项目先读这三个**：`CURRENT_STATE.md`（状态）、`reports/README.md`（当前阶段与报告索引）、
+> `zhuli/lastchat/docs/批次C1-B_记忆系统基础设施实施方案.md`（正在做的批次）。
+> 注意：`reports/` 里的报告是审查/设计产物，**不代表代码已实现**——以 `git log` 和源码为准。
 
 `zhuli/lastchat` 下的模块：`app`（壳与业务）、`ai`（模型接入）、`common` / `shared` / `ui-core`、
 `local-llm`（本地推理与 NPU 回落）、`speech` / `tts`、`search`、`highlight`、`document`、`workspace`，以及 `web-ui`。

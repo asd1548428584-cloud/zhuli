@@ -779,7 +779,7 @@ arm64-v8a debug APK 覆盖安装 Success（不清数据）。DB v15→v16 实测
 0 丢失 0 篡改，新增 4 条为真短信；新表 `zhuli_vec_queue`/`zhuli_tool_exec` 建成；integrity_check=ok。
 记忆页事实索引 0→2、重建闭环真机可用；自检全绿、隐私闸门 8 规则 + 三层自检通过；
 收到圆通快递通知证明采集链路真实可用；inbox 779→783；POST_NOTIFICATIONS granted=true。
-连续多页面操作约 10 分钟进程存活无 FATAL。该 ROM logcat 恒空（已记 D-026），以 DB+截图取证。
+连续多页面操作约 10 分钟进程存活无 FATAL。该 ROM logcat 恒空（已记 D-036），以 DB+截图取证。
 
 **真机未实测**：Agent 任务端到端（adb 无法注入中文，未真实发起）、云端工具调用、Gemma 语义检索
 （当前 hash 降级）、24h 长时浸泡。JVM 层已覆盖但未在真机人工走通，不宣称通过。

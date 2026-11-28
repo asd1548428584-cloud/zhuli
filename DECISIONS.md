@@ -2,6 +2,11 @@
 
 > 只记「已拍板」的事，未定的进 BLOCKERS.md。时间均为 2026-11-20。
 
+> **编号规则（2026-11-28 统一）**：总表用 `D-0xx` 连续编号；下文解释性小节继续沿用 `D-019`…`D-028`（2026-11-21 起写作时占用的号）。
+> 为避免撞号，2026-11-24 追加的 8 条总表条目已从 `D-019…D-026` **顺延为 `D-029…D-036`**，内容与依据一字未改。
+> 引用时：总表条目写 `D-029`…；解释性小节写 `D-019`…`D-028`。两套不再重叠，见下表与下方各节标题。
+> 总表中 `D-013` 为历史跳号（原始编号即缺，未使用），非本次重排造成；`D-019`…`D-028` 空缺是因为被下方解释性小节占用。
+
 | # | 决策 | 结论 | 依据 | 状态 |
 |---|---|---|---|---|
 | D-001 | git 提交身份 | 仓库级占位身份 `zhuli <dev@zhuli.local>`（不加 `--global`，不污染本机其他仓库） | 计划未覆盖，用户 2026-11-20 选定 | 已实施（c9f2c69） |
@@ -22,18 +27,18 @@
 | D-017 | 备份演练入口用广播 | `am broadcast -n com.zhuli.app/com.zhuli.core.BackupCommandReceiver --es cmd counts\|backup\|restore`（non-debuggable 包内部直接 return） | Activity extra 路径实测无效（已在栈里时 START_DELIVERED_TO_TOP 但无任何回调）；广播不依赖前台状态。停止态需 `-f 32`：<https://stackoverflow.com/questions/29978715> | AI 代决策（用户授权），模拟器验证 |
 | D-018 | 恢复失败文案 | Keystore 类异常**不再显示「null」**，改为「备份密钥已不在本机…（见 ADR-0002）」 | 实测 `pm clear` 后恢复抛 AEADBadTagException 且 message=null；密钥随清数据/卸载销毁属系统设计：<https://developer.android.com/privacy-and-security/keystore> | AI 代决策（用户授权），模拟器复现并验证新文案 |
 
-### 2026-11-24 · v16 接入决策
+### 2026-11-24 · v16 接入决策（编号顺延至 D-029+,见开头编号规则）
 
 | # | 决策 | 结论 | 依据 | 状态 |
 |---|---|---|---|---|
-| D-019 | v16 补丁接入方式 | 独立分支 `v16-integration`（从 `master` @ `7288f2d` 切），只以 `changes.patch` 为来源，`git apply --check` 后 apply；不用 `files/` 覆盖 | 用户要求保护工作区、不覆盖 master；基线核对一致、工作区干净 | 已实施，无冲突 |
-| D-020 | 补丁自带测试不可信 | 不信任 `02_VERIFY.md`「代码已写」声明，以实际编译/测试为准；补丁作者的未验证警告属实（首轮编译即失败） | 实测 `notify()` JVM 签名冲突 + 一批编译/运行错误 | 已确认，逐项修复 |
-| D-021 | 副作用后抛异常的状态 | 记 `UNKNOWN`（副作用是否已发生未知），**不记 FAILED**；FAILED 仅代表确认无副作用、可安全重试 | 幂等正确性：把可能已发生的副作用标成可重试会导致重复执行 | 已实施，`ToolIdempotencyTest` 覆盖 |
-| D-022 | 聊天请求 JSON 异常 | `OutgoingGate.scrub(requireMessages=true)`：结构异常即中止出网，不静默原样放行 | 防止闸门被畸形载荷绕过；fail-closed 原则 | 已实施，`OutgoingGateTest` 覆盖 |
-| D-023 | 工具执行恢复粒度 | 按 `taskId` 隔离 `recoverRunningExecutions(now, taskId)`；进程启动做全局 recover、任务内按 taskId | 全局恢复会把别的任务的执行误判为本任务，破坏幂等 | 已实施，SQLite 测试覆盖 |
-| D-024 | 多任务待审批 | 用户可用 `允许/拒绝 + 8 位任务号` 显式指定；多个待审批且无任务号时要求明确指定，不默认取最新 | 防止"允许"指向错误任务；审批恢复必须先 `Runtime.init()` | 已实施，`ZhuliAgentChatTest` 覆盖 |
-| D-025 | 直接真机验收 | 用户 2026-11-24 要求跳过雷电模拟器，直接在努比亚 Z70 Ultra 验收 | 用户明确指示；真机 MSI 已连接且能覆盖安装 | 已执行，验收通过 |
-| D-026 | 真机 logcat 为空的处理 | 该努比亚 ROM `logcat` 恒为空（OEM 限制），不视为应用故障；以 DB 状态 + 截图为权威证据，不编造日志 | 多 buffer 实测均空，但进程存活、界面正常、DB 迁移正确 | 已确认，已按此取证 |
+| D-029 | v16 补丁接入方式 | 独立分支 `v16-integration`（从 `master` @ `7288f2d` 切），只以 `changes.patch` 为来源，`git apply --check` 后 apply；不用 `files/` 覆盖 | 用户要求保护工作区、不覆盖 master；基线核对一致、工作区干净 | 已实施，无冲突 |
+| D-030 | 补丁自带测试不可信 | 不信任 `02_VERIFY.md`「代码已写」声明，以实际编译/测试为准；补丁作者的未验证警告属实（首轮编译即失败） | 实测 `notify()` JVM 签名冲突 + 一批编译/运行错误 | 已确认，逐项修复 |
+| D-031 | 副作用后抛异常的状态 | 记 `UNKNOWN`（副作用是否已发生未知），**不记 FAILED**；FAILED 仅代表确认无副作用、可安全重试 | 幂等正确性：把可能已发生的副作用标成可重试会导致重复执行 | 已实施，`ToolIdempotencyTest` 覆盖 |
+| D-032 | 聊天请求 JSON 异常 | `OutgoingGate.scrub(requireMessages=true)`：结构异常即中止出网，不静默原样放行 | 防止闸门被畸形载荷绕过；fail-closed 原则 | 已实施，`OutgoingGateTest` 覆盖 |
+| D-033 | 工具执行恢复粒度 | 按 `taskId` 隔离 `recoverRunningExecutions(now, taskId)`；进程启动做全局 recover、任务内按 taskId | 全局恢复会把别的任务的执行误判为本任务，破坏幂等 | 已实施，SQLite 测试覆盖 |
+| D-034 | 多任务待审批 | 用户可用 `允许/拒绝 + 8 位任务号` 显式指定；多个待审批且无任务号时要求明确指定，不默认取最新 | 防止"允许"指向错误任务；审批恢复必须先 `Runtime.init()` | 已实施，`ZhuliAgentChatTest` 覆盖 |
+| D-035 | 直接真机验收 | 用户 2026-11-24 要求跳过雷电模拟器，直接在努比亚 Z70 Ultra 验收 | 用户明确指示；真机 MSI 已连接且能覆盖安装 | 已执行，验收通过 |
+| D-036 | 真机 logcat 为空的处理 | 该努比亚 ROM `logcat` 恒为空（OEM 限制），不视为应用故障；以 DB 状态 + 截图为权威证据，不编造日志 | 多 buffer 实测均空，但进程存活、界面正常、DB 迁移正确 | 已确认，已按此取证 |
 
 
 ## 云端配置档案（2026-11-20 19:41 实配）

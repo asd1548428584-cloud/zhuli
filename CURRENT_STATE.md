@@ -113,7 +113,7 @@ JVM 签名冲突（与 `Object.notify()` 撞名），另有 `com.sun.net.httpser
 | 装机版本 | `dev 1.4.8 / 41`（AVD 2026-11-22 00:52；真机上次覆盖为 11-22 同版本） |
 | 包名 | `lastchat.rikkafork.cocolal.dev`（dev 变体带 `.dev` 后缀；stable 无后缀） |
 | minSdk / targetSdk / compileSdk | **28 / 36 / 36** |
-| 数据库 | `zhuli_inbox.db` **v15**，原 8 张表 + 新增 5 张（实体 / 事实 / 事实向量 / Agent 任务 / Agent 步骤） |
+| 数据库 | `zhuli_inbox.db` **v16**（v15 已于 2026-11-24 升级，仅作历史值），原 8 张表 + 新增 7 张（实体 / 事实 / 事实向量 / Agent 任务 / Agent 步骤 / 向量队列 / 工具执行） |
 | 备份格式 | v10（含 `zhuli_inbox.db` 本体；**密钥绑机，跨重装不可解**，见 B-9） |
 | 模块 | `:app :shared :ai :common :search :document :workspace :local-llm :speech :tts :highlight :ui-core :iosApp :app:baselineprofile` |
 
