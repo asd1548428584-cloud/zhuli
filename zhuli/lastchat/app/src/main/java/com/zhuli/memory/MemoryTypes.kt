@@ -60,13 +60,52 @@ enum class FactStatus {
      * 历史回填时置信度不够的事实：先存下来但不参与检索、不覆盖任何现有记忆，
      * 等用户在记忆页确认后再转 ACTIVE。存在它的唯一理由是"宁可多留一条待确认，
      * 也不要让低置信度的推断悄悄变成用户的事实"。
+     *
+     * 对应新模型的 `MemoryStatus.CANDIDATE`。
      */
     UNCONFIRMED,
 
-    SUPERSEDED, DELETED;
+    /** 被新值替代：曾经为真，现在不是当前值，但仍是历史。 */
+    SUPERSEDED,
+
+    /**
+     * 自然过期：世界时间越过 `valid_until`（任务到期、STATE 关闭），或时效耗尽。
+     * 与 `SUPERSEDED` 的区别：没有"被谁替代"，是时间自己走到了尽头。
+     */
+    EXPIRED,
+
+    /**
+     * 用户/策略明确否决：不是"以前是、现在不是"，而是"这条本来就不该记"。
+     * 与 `DELETED` 的区别：`DELETED` 是"删掉一条曾经接受的记忆"，
+     * `REJECTED` 是"从源头就不接受"。
+     */
+    REJECTED,
+
+    /** 用户删除（软删）。`pre_delete_status` 记录删除前的状态。 */
+    DELETED,
+
+    /**
+     * 兼容投影兜底：数据库里出现无法识别的状态值（手工改库、未来版本写入、数据损坏）。
+     *
+     * **非当前、不可自动激活、不参与检索与冲突配对**。绝不 fallback 到 `ACTIVE` ——
+     * 那会把"过期 / 否决 / 未来新增状态"显示成当前值，是数据层面的说谎。
+     */
+    UNKNOWN;
+
+    /** 只有 `ACTIVE` 是"当前为真"。`EXPIRED` / `REJECTED` / `DELETED` / `UNKNOWN` 全部为 false。 */
+    val isCurrent: Boolean get() = this == ACTIVE
+
+    /** 可以参与冲突配对的状态：当前值 + 待裁决候选。 */
+    val isActionable: Boolean get() = this == ACTIVE || this == UNCONFIRMED
 
     companion object {
-        fun of(raw: String): FactStatus = entries.firstOrNull { it.name == raw } ?: ACTIVE
+        /**
+         * 未知值（含 null、空串、大小写不符、未来新增值）一律 `UNKNOWN`。
+         *
+         * **禁止**写成 `?: ACTIVE` —— v16 及以前就是这么写的，导致
+         * "过期 / 否决 / 未来状态"全被显示成当前值。
+         */
+        fun of(raw: String?): FactStatus = entries.firstOrNull { it.name == raw } ?: UNKNOWN
     }
 }
 

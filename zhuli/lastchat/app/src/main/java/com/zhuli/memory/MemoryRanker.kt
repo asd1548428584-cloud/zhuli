@@ -109,15 +109,25 @@ object MemoryRanker {
      * 系统要做的是把冲突摆出来，而不是偷偷选一条。
      */
     fun conflicts(facts: List<Fact>): List<Pair<Fact, Fact>> {
-        val active = facts.filter { it.status == FactStatus.ACTIVE }
-        val bySlot = active.groupBy { it.slot }
+        // v2 起（D-6 第 7 条）：参与配对的是 ACTIVE + UNCONFIRMED（isActionable），不再只取 ACTIVE。
+        // 旧实现只 filter ACTIVE，而 R8/R9 会把打不平的新值放进 UNCONFIRMED、槽内只留 1 条 ACTIVE，
+        // 导致记忆页「需要你裁决」区域在真正有冲突时反而静默消失。
+        val actionable = facts.filter { it.status.isActionable }
         val out = ArrayList<Pair<Fact, Fact>>()
-        for ((_, group) in bySlot) {
-            if (group.size < 2) continue
-            val distinct = group.distinctBy { MemoryExtractor.norm(it.value) }
+        for ((_, group) in actionable.groupBy { it.slot }) {
+            val distinct = group
+                .sortedByDescending { it.observedAt }
+                .distinctBy { MemoryExtractor.norm(it.value) }
             if (distinct.size < 2) continue
-            // 相邻两两配对即可：UI 只需要知道「这几条打架」
-            for (i in 0 until distinct.size - 1) out.add(distinct[i] to distinct[i + 1])
+            val actives = distinct.filter { it.status == FactStatus.ACTIVE }
+            val candidates = distinct.filter { it.status == FactStatus.UNCONFIRMED }
+            if (actives.isNotEmpty() && candidates.isNotEmpty()) {
+                // 槽内有当前值：每个不同值的候选各成一对，UI 逐条裁决
+                for (a in actives) for (c in candidates) out.add(a to c)
+            } else {
+                // 槽内全是候选（异常/连续 R9）：退化为相邻两两配对
+                for (i in 0 until distinct.size - 1) out.add(distinct[i] to distinct[i + 1])
+            }
         }
         return out
     }

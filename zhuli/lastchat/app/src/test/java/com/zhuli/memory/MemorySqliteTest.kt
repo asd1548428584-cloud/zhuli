@@ -338,7 +338,7 @@ class MemorySqliteTest {
     // ---------------- 数据库迁移 ----------------
 
     @Test
-    fun `v15 库升级到 v16 是纯增量 存量事实与任务不丢`() {
+    fun `v15 库升级到 v17 是纯增量 存量事实与任务不丢`() {
         // 造一个 v15 库：只建 v15 里存在的表，把 version 写回 15
         db.close()
         ctx.deleteDatabase("zhuli_inbox.db")
@@ -378,7 +378,7 @@ class MemorySqliteTest {
         raw.version = 15
         raw.close()
 
-        // 用当前版本打开 → 触发 v15→v16
+        // 用当前版本打开 → 触发 v15→v17
         val upgraded = InboxDatabase(ctx)
         val repo2 = MemoryRepo(upgraded)
         assertEquals("存量事实丢了", 1, repo2.activeCount())
@@ -393,6 +393,11 @@ class MemorySqliteTest {
         // 新表必须存在（onUpgrade 建了、onOpen 也会补）
         assertTrue(tableExists(upgraded, "zhuli_vec_queue"))
         assertTrue(tableExists(upgraded, "zhuli_tool_exec"))
+        // v17：6 张记忆表由 createAll 建出，且 zhuli_fact 作为迁移源表必须保留（D-7 只禁止新建）
+        for (t in MemorySchema.BASE_TABLES) {
+            assertTrue("v17 新表缺失：$t", tableExists(upgraded, t))
+        }
+        assertTrue("老库的 zhuli_fact 被误删了", tableExists(upgraded, "zhuli_fact"))
         // v15 的存量事实应能在索引器首次运行时补建向量（由 pending 队列承担）
         repo2.enqueueAllActive(now)
         assertTrue(repo2.pendingVectorCount() > 0)

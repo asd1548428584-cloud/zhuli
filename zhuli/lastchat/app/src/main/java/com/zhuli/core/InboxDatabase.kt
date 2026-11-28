@@ -6,6 +6,7 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.zhuli.core.ZhuliLog as Log
+import com.zhuli.memory.MemorySchema
 
 /**
  * 收件箱 + 提取结果数据库。
@@ -47,7 +48,14 @@ class InboxDatabase(context: Context) :
         // v15：记忆核心（entity/fact）+ Agent 任务核心（agent_task/agent_step）
         // v16：事实向量索引队列（写入即排队、后台建索引、失败可重试）
         //      + 工具执行记录（执行前落意图、成功后落结果，崩溃后可判定「结果未知」而不是盲目重跑）
-        private const val DB_VERSION = 16
+        /**
+         * 17 = **结构就绪**（B1-1B：6 张 `zhuli_memory_*` 基表 + 15 个索引，全空）。
+         * 18 = 数据就绪（B1-3：`zhuli_fact` → `zhuli_memory_*` 迁移完成）。
+         *
+         * 一批一版本：如果 B1-1B 与 B1-3 共用 17，`onUpgrade` 无法表达
+         * "建表做过、迁移没做"这个中间态 —— 升到 17 后 B1-3 再也触发不了 onUpgrade。
+         */
+        private const val DB_VERSION = 17
 
         const val TABLE = "inbox"
         const val FTS_TABLE = "inbox_fts"
@@ -314,8 +322,16 @@ class InboxDatabase(context: Context) :
         createSkillTable(db)
         createEmbeddingTable(db)
         createSourceTable(db)
-        createCoreTables(db)
+        createCoreTablesV15(db)
+        // D-7 的「v17 起不再建 zhuli_fact」**推迟到 B4 落地**：
+        // D-7 的两层保证是一体的 —— 结构层（表不存在，fail-loud）+ 代码层（MemoryRepo 不再写它）。
+        // B1-1B 还没重写 MemoryRepo，此时停建 fact 会让新装库的每一次 ingest 直接抛
+        // `no such table`，把一个"未来才删的表"变成"现在就不能用的库"。
+        // 所以这里继续建（空表），等 B4 重写 MemoryRepo 时删掉本行即可 —— 函数已拆好。
+        createFactTableV15(db)
         createV16Tables(db)
+        // v17（B1-1B）：6 张记忆表 + 15 个索引，新装库直接带唯一索引（表是空的，不会冲突）。
+        MemorySchema.createAll(db, withUnique = true)
     }
 
     /**
@@ -336,8 +352,21 @@ class InboxDatabase(context: Context) :
             ensureColumns(db)
             // 新表也走同一套「缺就补」，避免再出现"升级有、新装没有"的漂移
             createSourceTable(db)
-            createCoreTables(db)
+            createCoreTablesV15(db)
             createV16Tables(db)
+            // v17 自愈：结构缺失就补表 + 普通索引。**不建** zhuli_fact（D-7）。
+            try {
+                MemorySchema.ensureStructure(db)
+            } catch (t: Throwable) {
+                Log.w(TAG, "v17 结构自愈失败（下次打开重试）", t)
+            }
+            // 唯一索引：正常路径由 onCreate/onUpgrade 建好；这里只兜"被手工删掉"的情况。
+            // 表里有重复值时建索引会抛，所以不能让异常冒到 onOpen —— 那会让整个库打不开。
+            try {
+                MemorySchema.ensureUniqueIndexes(db)
+            } catch (t: Throwable) {
+                Log.w(TAG, "v17 唯一索引自愈失败（可能存在重复值，待迁移处理）", t)
+            }
             if (orphanChecked.compareAndSet(false, true)) {
                 val n = purgeOrphanEmbeddings(db)
                 if (n > 0) Log.i(TAG, "清掉孤儿向量 $n 条")
@@ -493,12 +522,14 @@ class InboxDatabase(context: Context) :
     }
 
     /**
-     * v15：记忆与任务核心。
+     * v15：记忆与任务核心（**不含 `zhuli_fact`**）。
      * `CREATE TABLE IF NOT EXISTS` + 三处调用（onCreate / onUpgrade / onOpen）——
      * 与 source_rule 同一套打法，避免「升级有、新装没有」的漂移。
-     * 事实历史不物理删除：纠错时把旧行标 SUPERSEDED，新行写 superseded_by 指回去。
+     *
+     * D-7 拆分：`zhuli_fact` 被移到 [createFactTableV15]，只有 v15 及更早的老库
+     * 在升级补表时才建它 —— 新装库建一张永远为空的源表只会误导后来的人。
      */
-    private fun createCoreTables(db: SQLiteDatabase) {
+    private fun createCoreTablesV15(db: SQLiteDatabase) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS $TABLE_ENTITY (
@@ -513,31 +544,6 @@ class InboxDatabase(context: Context) :
             )
             """
         )
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS $TABLE_FACT (
-                $COL_F_ID INTEGER PRIMARY KEY AUTOINCREMENT,
-                $COL_F_SUBJECT TEXT NOT NULL,
-                $COL_F_PRED TEXT NOT NULL,
-                $COL_F_VALUE TEXT NOT NULL,
-                $COL_F_KIND TEXT NOT NULL DEFAULT 'OTHER',
-                $COL_F_CONF REAL NOT NULL DEFAULT 0.6,
-                $COL_F_STYPE TEXT NOT NULL DEFAULT 'INBOX',
-                $COL_F_SID INTEGER NOT NULL DEFAULT 0,
-                $COL_F_STEXT TEXT NOT NULL DEFAULT '',
-                $COL_F_OBSERVED INTEGER NOT NULL DEFAULT 0,
-                $COL_F_VALID_FROM INTEGER NOT NULL DEFAULT 0,
-                $COL_F_VALID_TO INTEGER NOT NULL DEFAULT 0,
-                $COL_F_STATUS TEXT NOT NULL DEFAULT 'ACTIVE',
-                $COL_F_SUPERSEDED INTEGER NOT NULL DEFAULT 0,
-                $COL_F_CREATED INTEGER NOT NULL,
-                $COL_F_UPDATED INTEGER NOT NULL
-            )
-            """
-        )
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_fact_slot ON $TABLE_FACT($COL_F_SUBJECT, $COL_F_PRED)")
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_fact_source ON $TABLE_FACT($COL_F_STYPE, $COL_F_SID)")
-        db.execSQL("CREATE INDEX IF NOT EXISTS idx_fact_status ON $TABLE_FACT($COL_F_STATUS, $COL_F_OBSERVED)")
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS $TABLE_TASK (
@@ -591,6 +597,45 @@ class InboxDatabase(context: Context) :
             )
             """
         )
+    }
+
+    /**
+     * v15 的旧事实表 `zhuli_fact`（D-7 拆分出来的单表）。
+     *
+     * **只在两种场合调用**：
+     * 1. `onUpgrade` 的 `oldVersion < 15` 分支 —— v15 之前的库本来就是靠这版 DDL 建这张表，
+     *    而 B1-3 迁移要以它为源表，不能缺；
+     * 2. 不调用 —— `onCreate`（新装）与 `onOpen`（自愈）**都不建**，避免造出永远为空的假表。
+     *
+     * v17 之后这张表只是"迁移源"，任何新代码都不得再写入；B1-3 迁移完成后它会被改名为
+     * `zhuli_fact_v1` 长期保留（历史不物理删除）。
+     */
+    private fun createFactTableV15(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_FACT (
+                $COL_F_ID INTEGER PRIMARY KEY AUTOINCREMENT,
+                $COL_F_SUBJECT TEXT NOT NULL,
+                $COL_F_PRED TEXT NOT NULL,
+                $COL_F_VALUE TEXT NOT NULL,
+                $COL_F_KIND TEXT NOT NULL DEFAULT 'OTHER',
+                $COL_F_CONF REAL NOT NULL DEFAULT 0.6,
+                $COL_F_STYPE TEXT NOT NULL DEFAULT 'INBOX',
+                $COL_F_SID INTEGER NOT NULL DEFAULT 0,
+                $COL_F_STEXT TEXT NOT NULL DEFAULT '',
+                $COL_F_OBSERVED INTEGER NOT NULL DEFAULT 0,
+                $COL_F_VALID_FROM INTEGER NOT NULL DEFAULT 0,
+                $COL_F_VALID_TO INTEGER NOT NULL DEFAULT 0,
+                $COL_F_STATUS TEXT NOT NULL DEFAULT 'ACTIVE',
+                $COL_F_SUPERSEDED INTEGER NOT NULL DEFAULT 0,
+                $COL_F_CREATED INTEGER NOT NULL,
+                $COL_F_UPDATED INTEGER NOT NULL
+            )
+            """
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_fact_slot ON $TABLE_FACT($COL_F_SUBJECT, $COL_F_PRED)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_fact_source ON $TABLE_FACT($COL_F_STYPE, $COL_F_SID)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_fact_status ON $TABLE_FACT($COL_F_STATUS, $COL_F_OBSERVED)")
     }
 
     /**
@@ -783,13 +828,22 @@ class InboxDatabase(context: Context) :
             migrateRepeatRules(db)
         }
         // v14→v15：记忆与 Agent 任务表。只加表、不动任何存量行，纯增量迁移。
+        // 老库必须连 zhuli_fact 一起建：B1-3 要以它为迁移源表。新装库则不建（D-7）。
         if (oldVersion < 15) {
-            createCoreTables(db)
+            createCoreTablesV15(db)
+            createFactTableV15(db)
         }
         // v15→v16：向量索引队列 + 工具执行记录。同样是纯增量；存量事实会在首次打开时
         // 由 MemoryIndexer 补建索引（见 MemoryRepo.enqueueAllActive），不在这里做模型推理。
         if (oldVersion < 16) {
             createV16Tables(db)
+        }
+        // v16→v17（B1-1B）：只建结构，不搬一行数据。
+        // 迁移（zhuli_fact → zhuli_memory_*）归 B1-3，届时另起 v17→v18 分支。
+        // 这里必须先建表：否则 onUpgrade 什么都不做，helper 仍会把 user_version 推到 17，
+        // 结果就是"版本号到了、表没有"，而且 B1-3 再也触发不了 onUpgrade。
+        if (oldVersion < 17) {
+            MemorySchema.createAll(db, withUnique = true)
         }
     }
 
