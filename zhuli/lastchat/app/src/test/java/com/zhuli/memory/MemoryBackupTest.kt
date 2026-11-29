@@ -173,6 +173,7 @@ class MemoryBackupTest {
 
         val corrupt = File(dir, "corrupt.db")
         corrupt.writeBytes(byteArrayOf(1, 2, 3))
+        val beforeSha = MemoryBackup.fileSha256(dbFile.absolutePath)
         var thrown: MemoryBackup.BackupFailedException? = null
         try {
             MemoryBackup.restore(dbFile.absolutePath, corrupt.absolutePath)
@@ -187,5 +188,89 @@ class MemoryBackupTest {
         assertEquals("当前库不得被写坏", 1,
             check.rawQuery("SELECT COUNT(*) FROM inbox", null).use { if (it.moveToFirst()) it.getInt(0) else -1 })
         check.close()
+        assertEquals("原库 SHA-256 必须不变", beforeSha, MemoryBackup.fileSha256(dbFile.absolutePath))
+    }
+
+    /**
+     * 原子替换失败（注入）：原库内容与 SHA-256 一字不变，且恢复失败后原库
+     * 仍能正常打开、查询、继续写入 —— "恢复失败保留活库"的完整闭环。
+     */
+    @Test fun `B15 原子替换失败时原库不变且仍可写`() {
+        val dbFile = File(dir, "live.db")
+        val raw = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        raw.execSQL("CREATE TABLE inbox(id INTEGER PRIMARY KEY, text TEXT)")
+        raw.execSQL("INSERT INTO inbox(text) VALUES('活库数据')")
+        raw.version = 16
+        raw.close()   // 调用契约：先关闭所有连接
+
+        // 一份**有效**的备份（内容不同，用于确认替换确实没发生）
+        val backup = File(dir, "good_backup.db")
+        SQLiteDatabase.openOrCreateDatabase(backup, null).apply {
+            execSQL("CREATE TABLE inbox(id INTEGER PRIMARY KEY, text TEXT)")
+            execSQL("INSERT INTO inbox(text) VALUES('备份数据')")
+            version = 16
+            close()
+        }
+        val backupSha = MemoryBackup.fileSha256(backup.absolutePath)
+        val liveBefore = MemoryBackup.fileSha256(dbFile.absolutePath)
+
+        MemoryBackup.RestoreFaultInjection.renameFailure = true
+        var thrown: MemoryBackup.BackupFailedException? = null
+        try {
+            MemoryBackup.restore(dbFile.absolutePath, backup.absolutePath)
+        } catch (t: MemoryBackup.BackupFailedException) {
+            thrown = t
+        }
+        MemoryBackup.RestoreFaultInjection.reset()
+        assertTrue("rename 失败必须抛异常", thrown != null)
+        assertTrue("${thrown?.message} 应为原子替换失败",
+            thrown!!.message!!.contains("RESTORE_ATOMIC_RENAME_FAILED"))
+        assertFalse("不得留下恢复临时文件", File(dbFile.absolutePath + ".restore-tmp").exists())
+
+        // 原库一字不变
+        assertEquals("活库数据保留", 1,
+            SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { db ->
+                db.rawQuery("SELECT COUNT(*) FROM inbox WHERE text='活库数据'", null)
+                    .use { if (it.moveToFirst()) it.getInt(0) else -1 }
+            })
+        assertEquals("原库 SHA-256 不变", liveBefore, MemoryBackup.fileSha256(dbFile.absolutePath))
+
+        // 恢复失败后原库仍可继续写入
+        SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { db ->
+            db.execSQL("INSERT INTO inbox(text) VALUES('失败后新写入')")
+            assertEquals(2, db.rawQuery("SELECT COUNT(*) FROM inbox", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+            db.close()
+        }
+    }
+
+    /**
+     * 连接关闭与文件锁处理：库被打开占用时调用方必须先 close；close 后恢复成功，
+     * 恢复后重新打开版本与数据正常（B14a 已覆盖恢复成功路径，这里盯"close 后恢复"）。
+     */
+    @Test fun `B16 关闭所有连接后恢复成功重开数据正常`() {
+        val dbFile = File(dir, "live16.db")
+        val raw = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        raw.execSQL("CREATE TABLE inbox(id INTEGER PRIMARY KEY, text TEXT)")
+        raw.execSQL("INSERT INTO inbox(text) VALUES('甲')")
+        raw.version = 16
+        raw.close()
+
+        val backup = File(dir, "backup16.db")
+        SQLiteDatabase.openOrCreateDatabase(backup, null).apply {
+            execSQL("CREATE TABLE inbox(id INTEGER PRIMARY KEY, text TEXT)")
+            execSQL("INSERT INTO inbox(text) VALUES('乙')")
+            version = 16
+            close()
+        }
+        MemoryBackup.restore(dbFile.absolutePath, backup.absolutePath)
+
+        val reopened = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        assertEquals("恢复后版本应为 16", 16, reopened.rawQuery("PRAGMA user_version", null)
+            .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertEquals("恢复后数据应为备份内容", 1,
+            reopened.rawQuery("SELECT COUNT(*) FROM inbox WHERE text='乙'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        reopened.close()
     }
 }

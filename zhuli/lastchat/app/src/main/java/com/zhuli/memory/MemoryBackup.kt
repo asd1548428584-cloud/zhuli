@@ -23,6 +23,19 @@ object MemoryBackup {
 
     class BackupFailedException(step: String, detail: String = "") : RuntimeException("$step: $detail")
 
+    /**
+     * 原子替换失败注入点（**仅测试**）：置位后 [restore] 在 rename 前抛
+     * `RESTORE_ATOMIC_RENAME_FAILED`，用于验证"替换失败保留原库"。生产代码永不置位。
+     *
+     * 为什么需要它：不能靠"先把原库删掉再 rename"伪造失败 —— 那本身就在破坏
+     * 本修复要验证的安全前提（任务书明确禁止）。
+     */
+    object RestoreFaultInjection {
+        @Volatile var renameFailure: Boolean = false
+
+        fun reset() { renameFailure = false }
+    }
+
     private const val BACKUP_DIR = "pre_migration"
     private const val TS_PATTERN = "yyyyMMdd_HHmmss_SSS"
     private const val BUFFER_SIZE = 64 * 1024
@@ -188,13 +201,16 @@ object MemoryBackup {
     }
 
     /**
-     * 恢复演练：调用方须先停库。覆盖式写回 dbPath，并先删掉 -journal/-wal/-shm，
-     * 防止旧日志在重开时被回放。
+     * 恢复演练：**调用方必须先关闭所有指向 dbPath 的数据库连接**（Android SQLiteDatabase
+     * 持有文件句柄；活库被占用时替换必然失败或留下不一致状态 —— 这是调用契约，不是可选优化）。
      *
-     * **B1-4 修复（P1 数据安全）**：先复制到同目录临时文件并校验它是可打开的有效 SQLite
-     * 库（`PRAGMA integrity_check` + `user_version` 可读），校验通过才原子替换正式库。
-     * 损坏/截断的备份在**任何字节覆盖活库之前**被拒绝 —— 原来只校验"复制保真度"，
-     * 一个 3 字节的坏备份会被忠实覆盖，活库数据直接丢失且无任何报错。
+     * 流程：备份 → 同目录临时文件 → 校验（integrity_check / user_version / SHA-256 保真）
+     * → 清理旧 sidecar → `Files.move(ATOMIC_MOVE)` 原子替换。
+     *
+     * **C1-B4 定点修复**：删除"rename 失败退化为直接复制覆盖"的降级路径 —— 复制中断会
+     * 破坏原有有效数据库，违反"恢复失败不能破坏活库"。`Files.move(ATOMIC_MOVE)` 在同一
+     * 文件系统内是原子的（rename(2) 语义），失败（EACCES/EBUSY/跨设备等）时原库一个字节
+     * 不动：抛 [BackupFailedException] 并清理临时文件，**绝不**退化为覆盖式写回。
      */
     fun restore(dbPath: String, backupPath: String) {
         val db = File(dbPath)
@@ -226,8 +242,8 @@ object MemoryBackup {
                 throw BackupFailedException("RESTORE_COPY_FAILED", t.javaClass.simpleName)
             }
 
-            // 2) 校验临时文件是有效 SQLite 库：integrity_check=ok 且 user_version 可读。
-            //    坏的/截断的备份在这里被拒，正式库完好无损。
+            // 2) 校验临时文件是有效 SQLite 库：integrity_check=ok、user_version 可读、
+            //    且副本 SHA-256 与备份一致（保真）。坏的/截断的备份在这里被拒，正式库完好无损。
             try {
                 val probe = SQLiteDatabase.openDatabase(
                     tmp.absolutePath, null, SQLiteDatabase.OPEN_READONLY,
@@ -249,34 +265,36 @@ object MemoryBackup {
                 // file is not a database / 任何打开失败都归一为"备份不可用"
                 throw BackupFailedException("BACKUP_INTEGRITY_FAILED", t.javaClass.simpleName)
             }
+            if (fileSha256(tmp.absolutePath) != fileSha256(backupPath)) {
+                throw BackupFailedException("RESTORE_SHA_MISMATCH")
+            }
 
-            // 3) 校验通过：清掉旧日志，原子替换。
+            // 3) 校验通过：清掉旧 sidecar（干净关闭的库本就没有热日志；有则属于旧库的
+            //    半提交状态，删掉比留着安全），然后**唯一**的替换路径是原子 rename。
             for (suffix in arrayOf("-journal", "-wal", "-shm")) {
                 runCatching { File(dbPath + suffix).delete() }
                     .getOrElse { throw BackupFailedException("SIDECAR_CLEANUP_FAILED") }
             }
-            if (!tmp.renameTo(db)) {
-                // rename 失败（跨设备/占用）时退化为复制 + 校验。
-                try {
-                    tmp.inputStream().use { input ->
-                        db.outputStream().use { output ->
-                            val buf = ByteArray(BUFFER_SIZE)
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                if (n > 0) output.write(buf, 0, n)
-                            }
-                            output.flush()
-                        }
-                    }
-                } catch (t: Throwable) {
-                    throw BackupFailedException("RESTORE_FALLBACK_COPY_FAILED", t.javaClass.simpleName)
-                }
-                if (fileSha256(backupPath) != fileSha256(dbPath)) {
-                    throw BackupFailedException("RESTORE_SHA_MISMATCH")
-                }
+            if (RestoreFaultInjection.renameFailure) {
+                // 仅测试置位：模拟 rename 失败（不能靠删原库来伪造失败——那本身就破坏前提）
+                throw BackupFailedException("RESTORE_ATOMIC_RENAME_FAILED", "injected")
+            }
+            try {
+                // ATOMIC_MOVE 在同一文件系统内走 rename(2)（Linux/Android 与 JVM 均如此），
+                // 替换是原子的；跨设备/不支持原子移动时抛异常而不是退化覆盖。
+                // 不用 android.system.Os.rename：它在 Robolectric 垫片里是静默 no-op。
+                java.nio.file.Files.move(
+                    java.nio.file.Paths.get(tmp.absolutePath),
+                    java.nio.file.Paths.get(db.absolutePath),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (t: Throwable) {
+                // 原子替换失败：原库原样保留，不退化为覆盖式写回。
+                throw BackupFailedException("RESTORE_ATOMIC_RENAME_FAILED", t.javaClass.simpleName)
             }
         } finally {
+            // rename 成功时 tmp 已不存在（被改名）；失败时删掉半成品，绝不误删原库。
             runCatching { if (tmp.exists()) tmp.delete() }
         }
     }

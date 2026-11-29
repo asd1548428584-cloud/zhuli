@@ -288,6 +288,51 @@ class MemoryMigrationDeviceTest {
         db.close()
     }
 
+    /**
+     * D07：真实文件系统上原子替换失败（注入）→ 原库内容与 SHA-256 一字不变，
+     * 且失败后原库仍可打开、查询、写入。B15 在 JVM 覆盖了同一路径，这里补设备层证据。
+     */
+    @Test
+    fun D07_atomicRenameFailure_keepsLiveDb() {
+        buildSampleAtProductionPath()
+        // 造一份不同的有效备份（内容不同，确认替换确实没发生）
+        val backupFile = File(ctx.cacheDir, "d07_backup_${System.nanoTime()}.db")
+        val rawB = ctx.openOrCreateDatabase(backupFile.absolutePath, Context.MODE_PRIVATE, null)
+        for (sql in V16_SCHEMA) rawB.execSQL(sql)
+        rawB.execSQL("INSERT INTO inbox(id,source,package_name,title,text) " +
+            "VALUES(1,'chat','com.tencent.mm','聊天','备份内容')")
+        rawB.execSQL("INSERT INTO zhuli_fact(id,subject,predicate,value,status,created_at,updated_at) " +
+            "VALUES(1,'我','住址','备份事实','ACTIVE',1,1)")
+        rawB.version = 16
+        rawB.close()
+
+        val livePath = ctx.getDatabasePath("zhuli_inbox.db").absolutePath
+        val liveBefore = MemoryBackup.fileSha256(livePath)
+        MemoryBackup.RestoreFaultInjection.renameFailure = true
+        var thrown: MemoryBackup.BackupFailedException? = null
+        try {
+            MemoryBackup.restore(livePath, backupFile.absolutePath)
+        } catch (t: MemoryBackup.BackupFailedException) {
+            thrown = t
+        }
+        MemoryBackup.RestoreFaultInjection.reset()
+        assertNotNull("rename 失败必须抛异常", thrown)
+        assertTrue("${thrown?.message} 应为原子替换失败",
+            thrown!!.message!!.contains("RESTORE_ATOMIC_RENAME_FAILED"))
+        assertFalse("不得留下恢复临时文件",
+            File(livePath + ".restore-tmp").exists())
+        assertEquals("原库 SHA-256 一字不变", liveBefore, MemoryBackup.fileSha256(livePath))
+
+        // 失败后原库仍可正常打开、查询、写入
+        val raw = ctx.openOrCreateDatabase(livePath, Context.MODE_PRIVATE, null)
+        assertEquals("原库事实完好", 9, count(raw, "zhuli_fact"))
+        raw.execSQL("INSERT INTO zhuli_fact(id,subject,predicate,value,status,created_at,updated_at) " +
+            "VALUES(99,'我','住址','失败后新写入','ACTIVE',1,1)")
+        assertEquals(10, count(raw, "zhuli_fact"))
+        raw.close()
+        backupFile.delete()
+    }
+
     // ==================== 工具 ====================
 
     private fun count(db: SQLiteDatabase, table: String): Int =
