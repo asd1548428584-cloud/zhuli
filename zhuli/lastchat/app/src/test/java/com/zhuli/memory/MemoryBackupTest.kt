@@ -3,8 +3,11 @@ package com.zhuli.memory
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
+import com.zhuli.core.InboxDatabase
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -88,5 +91,101 @@ class MemoryBackupTest {
         repeat(5) { File(d, "v17_${it}.db").writeBytes(byteArrayOf(it.toByte())) }
         MemoryBackup.prune(d)
         assertEquals(3, d.listFiles()!!.size)
+    }
+
+    // ---------------------------------------------------------------- B1-4 备份恢复闭环
+
+    /**
+     * 升级失败 → 从备份恢复 → 重新升级成功的完整闭环。
+     *
+     * 覆盖任务书第六部分：升级前备份存在、升级失败后恢复、恢复后版本与结构一致、
+     * 恢复后重新升级且记忆查询正常。备份必须救得回"迁移失败"的库。
+     */
+    @Test fun `B14a 升级失败后从备份恢复再重新升级成功`() {
+        val dbFile = ctx.getDatabasePath("zhuli_inbox.db")
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+        val raw = ctx.openOrCreateDatabase(dbFile.absolutePath, Context.MODE_PRIVATE, null)
+        for (sql in V16_SCHEMA) raw.execSQL(sql)
+        raw.execSQL("INSERT INTO inbox(id,source,package_name,title,text) VALUES(1,'chat','com.tencent.mm','聊天','文三路 100 号')")
+        raw.execSQL(
+            "INSERT INTO zhuli_fact(id,subject,predicate,value,status,created_at,updated_at) " +
+                "VALUES(1,'我','住址','文三路 100 号','ACTIVE',1,1)",
+        )
+        raw.version = 16
+        raw.close()
+
+        // 1) 升级失败（建表后注入故障）——备份应已生成
+        MemoryMigrator.MigrationFaultInjection.afterStructure = true
+        var openError: Throwable? = null
+        var openHelper: InboxDatabase? = null
+        try {
+            openHelper = InboxDatabase(ctx)
+            openHelper.readableDatabase
+        } catch (t: Throwable) {
+            openError = t
+        }
+        assertTrue("故障应冒泡", openError != null)
+        openHelper?.close()   // 释放文件锁，restore 才能原子替换
+        MemoryMigrator.MigrationFaultInjection.reset()
+
+        // 2) 从备份恢复
+        val backup = MemoryBackup.snapshotPath(16)
+        assertTrue("升级前备份应存在", File(backup).isFile)
+        MemoryBackup.restore(dbFile.absolutePath, backup)
+
+        // 3) 恢复后版本与结构一致
+        val restored = ctx.openOrCreateDatabase(dbFile.absolutePath, Context.MODE_PRIVATE, null)
+        assertEquals("恢复后版本应为 16", 16, restored.rawQuery("PRAGMA user_version", null)
+            .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertEquals("恢复后旧事实完好", 1,
+            restored.rawQuery("SELECT COUNT(*) FROM zhuli_fact", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertFalse("恢复后不得带半迁移新表", MemorySchema.tableExists(restored, T_MEM_ITEM))
+        restored.close()
+
+        // 4) 恢复后重新升级成功，记忆可查询
+        val helper = InboxDatabase(ctx)
+        helper.readableDatabase   // 先开库触发迁移，再读账本
+        val report = InboxDatabase.lastMigrationReport
+        assertNotNull("重新升级应成功", report)
+        assertEquals("failed=0", 0, report!!.failed)
+        val db = helper.readableDatabase
+        assertEquals("版本应为 18", 18, db.rawQuery("PRAGMA user_version", null)
+            .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        val hits = MemoryStore(db).searchItems("文三", 2_000_000L)  // bigram 检索用两字词
+        assertEquals("恢复后记忆可查询", 1, hits.size)
+        db.close()
+        dbFile.delete()
+    }
+
+    /**
+     * 恢复不得覆盖有效数据库却恢复失败：备份损坏时 restore 必须抛异常，
+     * 且**不能**把当前库写坏（先复制后校验，SHA 不符即抛，库文件未被截断）。
+     */
+    @Test fun `B14b 备份损坏时恢复失败且不动当前库`() {
+        val dbFile = File(dir, "live.db")
+        val raw = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        raw.execSQL("CREATE TABLE inbox(id INTEGER PRIMARY KEY, text TEXT)")
+        raw.execSQL("INSERT INTO inbox(text) VALUES('有效数据')")
+        raw.version = 16
+        raw.close()
+
+        val corrupt = File(dir, "corrupt.db")
+        corrupt.writeBytes(byteArrayOf(1, 2, 3))
+        var thrown: MemoryBackup.BackupFailedException? = null
+        try {
+            MemoryBackup.restore(dbFile.absolutePath, corrupt.absolutePath)
+        } catch (t: MemoryBackup.BackupFailedException) {
+            thrown = t
+        }
+        assertTrue("损坏备份必须拒绝恢复", thrown != null)
+        assertTrue("${thrown?.message} 应为完整性校验失败",
+            thrown!!.message!!.contains("BACKUP_INTEGRITY_FAILED"))
+
+        val check = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        assertEquals("当前库不得被写坏", 1,
+            check.rawQuery("SELECT COUNT(*) FROM inbox", null).use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        check.close()
     }
 }

@@ -189,7 +189,12 @@ object MemoryBackup {
 
     /**
      * 恢复演练：调用方须先停库。覆盖式写回 dbPath，并先删掉 -journal/-wal/-shm，
-     * 防止旧日志在重开时被回放。写完校验 SHA-256，确保覆盖结果就是备份字节。
+     * 防止旧日志在重开时被回放。
+     *
+     * **B1-4 修复（P1 数据安全）**：先复制到同目录临时文件并校验它是可打开的有效 SQLite
+     * 库（`PRAGMA integrity_check` + `user_version` 可读），校验通过才原子替换正式库。
+     * 损坏/截断的备份在**任何字节覆盖活库之前**被拒绝 —— 原来只校验"复制保真度"，
+     * 一个 3 字节的坏备份会被忠实覆盖，活库数据直接丢失且无任何报错。
      */
     fun restore(dbPath: String, backupPath: String) {
         val db = File(dbPath)
@@ -200,34 +205,79 @@ object MemoryBackup {
         db.parentFile?.let { parent ->
             if (!parent.exists() && !parent.mkdirs()) throw BackupFailedException("DB_DIR_CREATE_FAILED")
         }
-        for (suffix in arrayOf("-journal", "-wal", "-shm")) {
-            try {
-                File(dbPath + suffix).delete()
-            } catch (t: Throwable) {
-                throw BackupFailedException("SIDECAR_CLEANUP_FAILED", t.javaClass.simpleName)
-            }
-        }
 
+        // 临时文件与正式库同目录，保证 rename 是同一文件系统内的原子操作。
+        val tmp = File(db.parentFile, db.name + ".restore-tmp")
         try {
-            backup.inputStream().use { input ->
-                db.outputStream().use { output ->
-                    val buf = ByteArray(BUFFER_SIZE)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        if (n > 0) output.write(buf, 0, n)
+            // 1) 备份 → 临时文件（此时正式库一个字节都没动）
+            try {
+                backup.inputStream().use { input ->
+                    tmp.outputStream().use { output ->
+                        val buf = ByteArray(BUFFER_SIZE)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n > 0) output.write(buf, 0, n)
+                        }
+                        output.flush()
                     }
-                    output.flush()
+                }
+            } catch (t: Throwable) {
+                throw BackupFailedException("RESTORE_COPY_FAILED", t.javaClass.simpleName)
+            }
+
+            // 2) 校验临时文件是有效 SQLite 库：integrity_check=ok 且 user_version 可读。
+            //    坏的/截断的备份在这里被拒，正式库完好无损。
+            try {
+                val probe = SQLiteDatabase.openDatabase(
+                    tmp.absolutePath, null, SQLiteDatabase.OPEN_READONLY,
+                )
+                try {
+                    val ok = probe.rawQuery("PRAGMA integrity_check", null).use { c ->
+                        c.moveToFirst() && "ok".equals(c.getString(0), ignoreCase = true)
+                    }
+                    if (!ok) throw BackupFailedException("BACKUP_INTEGRITY_FAILED")
+                    probe.rawQuery("PRAGMA user_version", null).use { c ->
+                        if (!c.moveToFirst()) throw BackupFailedException("BACKUP_HEADER_UNREADABLE")
+                    }
+                } finally {
+                    probe.close()
+                }
+            } catch (t: BackupFailedException) {
+                throw t
+            } catch (t: Throwable) {
+                // file is not a database / 任何打开失败都归一为"备份不可用"
+                throw BackupFailedException("BACKUP_INTEGRITY_FAILED", t.javaClass.simpleName)
+            }
+
+            // 3) 校验通过：清掉旧日志，原子替换。
+            for (suffix in arrayOf("-journal", "-wal", "-shm")) {
+                runCatching { File(dbPath + suffix).delete() }
+                    .getOrElse { throw BackupFailedException("SIDECAR_CLEANUP_FAILED") }
+            }
+            if (!tmp.renameTo(db)) {
+                // rename 失败（跨设备/占用）时退化为复制 + 校验。
+                try {
+                    tmp.inputStream().use { input ->
+                        db.outputStream().use { output ->
+                            val buf = ByteArray(BUFFER_SIZE)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                if (n > 0) output.write(buf, 0, n)
+                            }
+                            output.flush()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    throw BackupFailedException("RESTORE_FALLBACK_COPY_FAILED", t.javaClass.simpleName)
+                }
+                if (fileSha256(backupPath) != fileSha256(dbPath)) {
+                    throw BackupFailedException("RESTORE_SHA_MISMATCH")
                 }
             }
-        } catch (t: BackupFailedException) {
-            throw t
-        } catch (t: Throwable) {
-            throw BackupFailedException("RESTORE_COPY_FAILED", t.javaClass.simpleName)
-        }
-
-        if (fileSha256(backupPath) != fileSha256(dbPath)) {
-            throw BackupFailedException("RESTORE_SHA_MISMATCH")
+        } finally {
+            runCatching { if (tmp.exists()) tmp.delete() }
         }
     }
 

@@ -445,10 +445,15 @@ class MemorySchemaUpgradeTest {
 
     private fun userVersion(db: SQLiteDatabase): Int =
         db.rawQuery("PRAGMA user_version", null).use { if (it.moveToFirst()) it.getInt(0) else -1 }
+}
 
-    // ==================== 真实 v16 schema（逐字取自真机库） ====================
-
-private val V16_SCHEMA: List<String> = listOf(
+/**
+ * 真实 v16 库 schema DDL（15 表 + 19 索引，逐字取自真机库 sqlite_master）。
+ * 顶层声明供 [MemoryMigrationAcceptanceTest] / [MemoryBackupTest] 复用 ——
+ * 三个测试关注点不同（结构 / 数据 / 备份），但夹具必须同源，
+ * 不能一边用完整 DDL 一边用简化表。
+ */
+val V16_SCHEMA: List<String> = listOf(
     // table: chat_log
     """
     CREATE TABLE chat_log (
@@ -733,4 +738,3 @@ private val V16_SCHEMA: List<String> = listOf(
     CREATE INDEX idx_vecq_at ON zhuli_vec_queue(at)
     """.trimIndent(),
 )
-}

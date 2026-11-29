@@ -554,4 +554,84 @@ class MemoryMigratorTest {
         assertNotEquals(deletedId, scalar(db, "SELECT superseded_by FROM $T_MEM_ITEM WHERE id=$oldId"))
         db.close()
     }
+
+    // ---------------------------------------------------------------- B1-4 故障注入（F1–F4）
+
+    /**
+     * 每个故障用例的通用断言：异常冒泡 + 事务整体回滚 + 原始数据完好 +
+     * 解除注入后重试成功。任何一条不满足即"部分迁移却标记成功"。
+     */
+    private fun assertRolledBack(db: android.database.sqlite.SQLiteDatabase, factRows: Int) {
+        assertEquals("回滚后 item 应为 0", 0, scalar(db, "SELECT COUNT(*) FROM $T_MEM_ITEM"))
+        assertEquals("旧事实完好", factRows, scalar(db, "SELECT COUNT(*) FROM zhuli_fact"))
+        assertFalse("回滚后不得改名", MemorySchema.tableExists(db, "zhuli_fact_v1"))
+        assertTrue("回滚后源表保留", MemorySchema.tableExists(db, "zhuli_fact"))
+    }
+
+    @Test fun `F1 建表完成后故障整体回滚且重试成功`() {
+        val db = fixture()
+        fact(db, 1, "地址一"); fact(db, 2, "地址二"); fact(db, 3, "地址三")
+        MemoryMigrator.MigrationFaultInjection.afterStructure = true
+        var thrown: Throwable? = null
+        try { run(db) } catch (t: Throwable) { thrown = t }
+        assertTrue("应抛注入异常：$thrown", thrown is MemoryMigrator.MigrationFaultException)
+        assertTrue("异常点应为 afterStructure", thrown!!.message!!.contains("afterStructure"))
+        assertRolledBack(db, 3)
+        MemoryMigrator.MigrationFaultInjection.reset()
+        val r = run(db)
+        assertEquals("failed=0", 0, r.failed)
+        assertEquals(3, r.inserted)
+        db.close()
+    }
+
+    @Test fun `F2 部分数据迁移后故障整体回滚且不残留半迁移`() {
+        val db = fixture()
+        fact(db, 1, "地址一"); fact(db, 2, "地址二"); fact(db, 3, "地址三")
+        MemoryMigrator.MigrationFaultInjection.afterSomeRows = true
+        var thrown: Throwable? = null
+        try { run(db) } catch (t: Throwable) { thrown = t }
+        assertTrue("应抛注入异常：$thrown", thrown is MemoryMigrator.MigrationFaultException)
+        assertTrue("异常点应为 afterSomeRows", thrown!!.message!!.contains("afterSomeRows"))
+        assertRolledBack(db, 3)
+        MemoryMigrator.MigrationFaultInjection.reset()
+        val r = run(db)
+        assertEquals("failed=0", 0, r.failed)
+        assertEquals(3, r.inserted)
+        db.close()
+    }
+
+    @Test fun `F3 向量迁移完成后故障整体回滚且向量完好`() {
+        val db = fixture()
+        fact(db, 1, "地址一"); fact(db, 2, "地址二")
+        vector(db, 1, "hash-2gram-v1|256")
+        MemoryMigrator.MigrationFaultInjection.afterVectors = true
+        var thrown: Throwable? = null
+        try { run(db) } catch (t: Throwable) { thrown = t }
+        assertTrue("应抛注入异常：$thrown", thrown is MemoryMigrator.MigrationFaultException)
+        assertTrue("异常点应为 afterVectors", thrown!!.message!!.contains("afterVectors"))
+        assertRolledBack(db, 2)
+        assertEquals("向量未随事务回滚", 1, scalar(db, "SELECT COUNT(*) FROM zhuli_fact_vec"))
+        assertEquals("向量未改挂", 1, scalar(db, "SELECT COUNT(*) FROM zhuli_fact_vec WHERE fact_id=1"))
+        MemoryMigrator.MigrationFaultInjection.reset()
+        val r = run(db)
+        assertEquals("failed=0", 0, r.failed)
+        assertEquals(2, r.inserted)
+        db.close()
+    }
+
+    @Test fun `F4 迁移末尾（账本计算前）故障整体回滚且旧表未改名`() {
+        val db = fixture()
+        fact(db, 1, "地址一"); fact(db, 2, "地址二")
+        MemoryMigrator.MigrationFaultInjection.afterRename = true
+        var thrown: Throwable? = null
+        try { run(db) } catch (t: Throwable) { thrown = t }
+        assertTrue("应抛注入异常：$thrown", thrown is MemoryMigrator.MigrationFaultException)
+        assertTrue("异常点应为 afterRename", thrown!!.message!!.contains("afterRename"))
+        assertRolledBack(db, 2)
+        MemoryMigrator.MigrationFaultInjection.reset()
+        val r = run(db)
+        assertEquals("failed=0", 0, r.failed)
+        assertTrue("重试后旧表应改名", !MemorySchema.tableExists(db, "zhuli_fact"))
+        db.close()
+    }
 }

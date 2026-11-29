@@ -59,6 +59,44 @@ object MemoryMigrator {
     private val KNOWN_CARRIERS = setOf("notification", "chat", "share", "link", "sms")
     private val KNOWN_LEGACY_TYPES = setOf("USER", "INBOX", "INFERRED", "SYSTEM")
 
+    /**
+     * B1-4 故障注入点（**仅测试**）：置位后在对应阶段抛 [MigrationFaultException]，
+     * 用于验证事务回滚完整性。生产代码路径永不置位 —— 置位入口只在 androidTest /
+     * Robolectric 测试里，且每个用例用完即 [reset]。
+     *
+     * 五个点对应「真实迁移路径上可能出错的阶段」：
+     * - [afterStructure] 建表完成后（还没搬一行数据）
+     * - [afterSomeRows] 搬完前 3 行后（部分数据已入库但未提交）
+     * - [afterVectors] 向量两阶段重映射完成后、FTS 重建前
+     * - [afterRename] 旧表改名完成后、账本计算前（迁移接近结束）
+     */
+    object MigrationFaultInjection {
+        var afterStructure = false
+        var afterSomeRows = false
+        var afterVectors = false
+        var afterRename = false
+
+        fun reset() {
+            afterStructure = false
+            afterSomeRows = false
+            afterVectors = false
+            afterRename = false
+        }
+
+        fun check(point: String) {
+            when (point) {
+                "afterStructure" -> if (afterStructure) throw MigrationFaultException(point)
+                "afterSomeRows" -> if (afterSomeRows) throw MigrationFaultException(point)
+                "afterVectors" -> if (afterVectors) throw MigrationFaultException(point)
+                "afterRename" -> if (afterRename) throw MigrationFaultException(point)
+            }
+        }
+    }
+
+    /** 故障注入异常（测试专用；与真实迁移错误的区分便于断言）。 */
+    class MigrationFaultException(point: String) : RuntimeException("FAULT_INJECTED@$point")
+
+
     private fun str(c: Cursor, name: String): String {
         val i = c.getColumnIndex(name)
         return if (i < 0 || c.isNull(i)) "" else c.getString(i) ?: ""
@@ -160,6 +198,7 @@ object MemoryMigrator {
 
         MemorySchema.ensureFts(db, mode)
         val store = MemoryStore(db, mode)
+        MigrationFaultInjection.check("afterStructure")
         var inserted = 0
         var merged = 0
         var skippedEmpty = 0
@@ -210,6 +249,7 @@ object MemoryMigrator {
             val oldId = l("id")
             if (oldId in skippedForTest) continue          // 人为制造漏处理，验证 I1
             require(processedIds.add(oldId)) { "旧记录 $oldId 被重复处理，账本不可信" }
+            if (processedIds.size >= 3) MigrationFaultInjection.check("afterSomeRows")
 
             val subject = s("subject").trim()
             val predicate = s("predicate").trim()
@@ -338,6 +378,7 @@ object MemoryMigrator {
 
         // P1-4：逐条处理旧向量，按 idMap 改挂新 memory id。
         val vectors = migrateVectors(db, idMap, oldFactIds, now)
+        MigrationFaultInjection.check("afterVectors")
 
         val ftsRows = if (mode == FtsMode.NONE) {
             -1
@@ -350,6 +391,7 @@ object MemoryMigrator {
             if (ftsRows == expected) I5Status.PASS else I5Status.FAIL
 
         db.execSQL("ALTER TABLE zhuli_fact RENAME TO zhuli_fact_v1")
+        MigrationFaultInjection.check("afterRename")
 
         // P1-3：I1 用独立基准 + 已处理 id 集合；I6 用改名后表的真实行数，与派生计数无关。
         val classified = inserted + merged + skippedEmpty + skippedSecret + skippedTooLong + rejected
