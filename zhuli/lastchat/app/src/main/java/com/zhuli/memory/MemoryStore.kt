@@ -160,6 +160,21 @@ class MemoryStore(private val db: SQLiteDatabase) {
         } else {
             "dedupe_key=? AND status IN ('ACTIVE','CANDIDATE')" to arrayOf(dedupeKey)
         }
+        // C2 墓碑检查（仅运行期）：同 dedupe_key 的 DELETED/REJECTED 行是用户的终局决定，
+        // 拒绝/删除后同源重抽不得复活新候选 —— 直接抑制。迁移路径（forcedStatus）不查：
+        // 历史行按既成状态原样落库。
+        if (forcedStatus == null) {
+            val rejected = d.rawQuery(
+                "SELECT 1 FROM $T_MEM_ITEM WHERE dedupe_key=? AND status='REJECTED' LIMIT 1",
+                arrayOf(dedupeKey),
+            ).use { it.moveToFirst() }
+            if (rejected) return InsertResult.Suppressed(SuppressReason.REJECTED_WITHOUT_RESTORE)
+            val deleted = d.rawQuery(
+                "SELECT 1 FROM $T_MEM_ITEM WHERE dedupe_key=? AND status='DELETED' LIMIT 1",
+                arrayOf(dedupeKey),
+            ).use { it.moveToFirst() }
+            if (deleted) return InsertResult.Suppressed(SuppressReason.DELETED_WITHOUT_RESTORE)
+        }
         val existing = d.rawQuery(
             "SELECT id FROM $T_MEM_ITEM WHERE $dedupeWhere LIMIT 1", dedupeArgs,
         ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
@@ -316,6 +331,24 @@ class MemoryStore(private val db: SQLiteDatabase) {
             arrayOf(id.toString()),
         )
         if (rows > 0) syncFts(d, id, item.searchText)
+        rows > 0
+    }
+
+    /** CANDIDATE → REJECTED（终局）：拒绝后不再出现在待确认队列，同源重抽被墓碑检查抑制。 */
+    fun reject(id: Long, now: Long): Boolean = write { d ->
+        val item = readItemInternal(d, id) ?: return@write false
+        if (item.status != MemoryStatus.CANDIDATE) return@write false
+        val rows = d.update(
+            T_MEM_ITEM,
+            ContentValues().apply {
+                put("status", MemoryStatus.REJECTED.name)
+                put("invalidated_at", now)
+                put("updated_at", now)
+            },
+            "id=? AND status='CANDIDATE'",
+            arrayOf(id.toString()),
+        )
+        if (rows > 0) syncFts(d, id, null)   // 移出检索索引
         rows > 0
     }
 

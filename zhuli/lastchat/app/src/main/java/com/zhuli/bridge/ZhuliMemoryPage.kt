@@ -2,6 +2,7 @@ package com.zhuli.bridge
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,6 +15,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -37,6 +39,7 @@ import com.zhuli.memory.FtsMode
 import com.zhuli.memory.FtsProbe
 import com.zhuli.memory.MemoryBackfill
 import com.zhuli.memory.MemoryIndexer
+import com.zhuli.memory.MemoryRepo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,9 +61,11 @@ fun ZhuliMemoryScreen() {
 
     var query by remember { mutableStateOf("") }
     var tick by remember { mutableIntStateOf(0) }
+    val scope = rememberCoroutineScope()
     var editing by remember { mutableStateOf<Fact?>(null) }
     var deleting by remember { mutableStateOf<Fact?>(null) }
     var editValue by remember { mutableStateOf("") }
+    var evidenceRows by remember { mutableStateOf<List<MemoryRepo.EvidenceRow>>(emptyList()) }
     var indexMsg by remember { mutableStateOf("") }
     // A-06：档位与文案都来自 FtsProbe，页面内不内联第二份降级文案。
     val ftsMode by produceState(initialValue = FtsProbe.cachedMode(context), tick) {
@@ -271,9 +276,14 @@ fun ZhuliMemoryScreen() {
                                             tick++
                                         }) { Text("确认") }
                                         TextButton(onClick = {
-                                            ZhuliAgentRuntime.memory.deleteFact(f.id, System.currentTimeMillis())
+                                            ZhuliAgentRuntime.memory.rejectFact(f.id, System.currentTimeMillis())
                                             tick++
-                                        }) { Text("丢弃") }
+                                        }) { Text("拒绝") }
+                                        TextButton(onClick = {
+                                            scope.launch(Dispatchers.IO) {
+                                                evidenceRows = ZhuliAgentRuntime.memory.sourceEvidence(f.id)
+                                            }
+                                        }) { Text("依据") }
                                     }
                                 },
                             )
@@ -334,6 +344,36 @@ fun ZhuliMemoryScreen() {
                 }) { Text("删除") }
             },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
+        )
+    }
+
+    evidenceRows.takeIf { it.isNotEmpty() }?.let { rows ->
+        AlertDialog(
+            onDismissRequest = { evidenceRows = emptyList() },
+            title = { Text("这条记忆的依据（${rows.size} 条来源）") },
+            text = {
+                Column(modifier = Modifier.heightIn(max = 320.dp)) {
+                    rows.forEach { e ->
+                        Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                            Text(
+                                "[${e.role}]${e.sourceType}" +
+                                    (if (e.refId.isNotBlank()) " #${e.refId}" else "") +
+                                    "｜到达 ${e.seenCount} 次",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            Text(
+                                e.excerpt.ifBlank { "（无原文摘录）" },
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { evidenceRows = emptyList() }) { Text("关闭") }
+            },
         )
     }
 }

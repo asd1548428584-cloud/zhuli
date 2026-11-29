@@ -58,7 +58,16 @@ class MemoryRepo(private val db: Db) {
             if (d.subject.isBlank() || d.value.isBlank()) continue
             // 同槽位不同值：低置信度不覆盖高置信度（旧实现的硬规则，门面化后仍须成立）。
             val slotCurrent = activeOf(d.subject.trim(), d.predicate.trim()).firstOrNull()
-            if (slotCurrent != null && d.confidence >= activateThreshold &&
+            // C2 冲突策略：自动抽取（INBOX）撞上用户已确认的 ACTIVE 事实时**不自动覆盖** ——
+            // 新候选降级 CANDIDATE + 写 CONFLICTS_WITH 关系，进「待确认/冲突」区让用户裁决。
+            // 用户明确陈述（USER，经 Agent save_fact）仍走原自动取代路径：那是用户自己说的。
+            // 只对「用户确认/用户陈述的事实」保护：INBOX 撞 INBOX 仍按原逻辑自动取代
+            // （外部系统信息更新），否则历史通知流会全部堆成待确认候选。
+            val conflictsWith = slotCurrent != null &&
+                source == SourceType.INBOX &&
+                slotCurrent.sourceType == SourceType.USER &&
+                slotCurrent.value.trim() != d.value.trim()
+            if (slotCurrent != null && !conflictsWith && d.confidence >= activateThreshold &&
                 d.confidence + 0.05 < slotCurrent.confidence
             ) continue
             val draft = MemoryDraft(
@@ -72,13 +81,23 @@ class MemoryRepo(private val db: Db) {
                 source = refOf(source, sourceId),
                 excerpt = d.sourceText,
                 legacyKind = d.kind.name,
-                forceCandidate = d.confidence < activateThreshold,
+                forceCandidate = d.confidence < activateThreshold || conflictsWith,
             )
             when (val r = s.insert(draft, now)) {
                 is InsertResult.Created -> {
                     inserted++
                     // 只有 ACTIVE 才取代同槽位旧值；CANDIDATE 只待裁决，不许覆盖现有事实。
-                    if (r.status != MemoryStatus.ACTIVE) continue@loop
+                    if (r.status != MemoryStatus.ACTIVE) {
+                        if (conflictsWith && slotCurrent != null) {
+                            db.writableDatabase.execSQL(
+                                "INSERT OR IGNORE INTO ${T_MEM_RELATION}(from_id,to_id,relation,note,created_at) " +
+                                    "VALUES(?,?,?,?,?)",
+                                arrayOf<Any>(r.id, slotCurrent.id, "CONFLICTS_WITH",
+                                    "自动候选与已确认事实冲突，待用户裁决", now),
+                            )
+                        }
+                        continue@loop
+                    }
                     db.writableDatabase.execSQL(
                         "UPDATE ${T_MEM_ITEM} SET status='SUPERSEDED', superseded_by=?, updated_at=?, " +
                             "valid_until=CASE WHEN valid_from>0 THEN valid_from ELSE ? END " +
@@ -88,6 +107,8 @@ class MemoryRepo(private val db: Db) {
                     enqueueVector(r.id, now)
                 }
                 is InsertResult.Reinforced -> Unit
+                // C2：命中墓碑（拒绝/删除后同源重抽）→ 抑制，不复活、不重复出现
+                is InsertResult.Suppressed -> Unit
                 else -> Unit
             }
         }
@@ -116,6 +137,51 @@ class MemoryRepo(private val db: Db) {
     /** 历史回填留下的待确认事实。 */
     fun unconfirmed(limit: Int = 100): List<Fact> = query(
         "i.status='CANDIDATE' ORDER BY i.recorded_at DESC LIMIT $limit", emptyArray(), limit,
+    )
+
+    /** 用户拒绝一条待确认候选 → REJECTED（终局）：不再出现在待确认队列，同源重抽被抑制。 */
+    fun rejectFact(id: Long, now: Long): Boolean {
+        val f = byId(id) ?: return false
+        if (f.status != FactStatus.UNCONFIRMED) return false
+        if (!store().reject(id, now)) return false
+        onIndexRequested?.invoke()
+        return true
+    }
+
+    /** 一条记忆的全部来源证据（UI「查看依据」）：source 原文摘录 + 角色 + 到达次数。 */
+    fun sourceEvidence(id: Long): List<EvidenceRow> {
+        val db = db.writableDatabase
+        return db.rawQuery(
+            "SELECT s.source_type, s.ref_table, s.ref_id, s.excerpt, e.role, e.seen_count, " +
+                "s.captured_at FROM ${T_MEM_EVIDENCE} e JOIN ${T_MEM_SOURCE} s ON s.id=e.source_id " +
+                "WHERE e.memory_id=? ORDER BY e.role, s.captured_at",
+            arrayOf(id.toString()),
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(EvidenceRow(
+                        sourceType = c.getString(0),
+                        refTable = c.getString(1),
+                        refId = c.getString(2),
+                        excerpt = c.getString(3) ?: "",
+                        role = c.getString(4) ?: "",
+                        seenCount = c.getInt(5),
+                        capturedAt = c.getLong(6),
+                    ))
+                }
+            }
+        }
+    }
+
+    /** 证据行（UI 用）。 */
+    data class EvidenceRow(
+        val sourceType: String,
+        val refTable: String,
+        val refId: String,
+        val excerpt: String,
+        val role: String,
+        val seenCount: Int,
+        val capturedAt: Long,
     )
 
     /** 用户确认一条待确认事实 → ACTIVE，并进入向量索引队列。 */
