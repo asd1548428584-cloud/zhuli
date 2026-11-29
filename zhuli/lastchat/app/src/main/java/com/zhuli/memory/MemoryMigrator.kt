@@ -285,8 +285,10 @@ object MemoryMigrator {
                 is InsertResult.Created -> { inserted++; idMap[oldId] = r.id }
                 is InsertResult.Reinforced -> { merged++; idMap[oldId] = r.id }
                 is InsertResult.Duplicate -> {
+                    // 直接用 insertInternal 实际命中的 ID，绝不再按内容模糊反查——
+                    // 那会跨 ACTIVE/DELETED 等历史状态串到另一条记忆上。
                     merged++
-                    idMap[oldId] = existingId(db, subject, predicate, value)
+                    idMap[oldId] = r.id
                 }
                 is InsertResult.Rejected -> { rejected++ }
                 else -> { rejected++ }
@@ -533,16 +535,6 @@ object MemoryMigrator {
         )
         return scalar(db, "SELECT COUNT(*) FROM zhuli_vec_queue") - before
     }
-
-    private fun existingId(
-        db: SQLiteDatabase,
-        subject: String,
-        predicate: String,
-        value: String,
-    ): Long = db.rawQuery(
-        "SELECT id FROM $T_MEM_ITEM WHERE subject_key=? AND predicate=? AND value=? LIMIT 1",
-        arrayOf(MemoryText.norm(subject), predicate, value),
-    ).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
     private fun scalar(db: SQLiteDatabase, sql: String, args: Array<String> = emptyArray()): Int =
         db.rawQuery(sql, args).use { if (it.moveToFirst()) it.getInt(0) else -1 }

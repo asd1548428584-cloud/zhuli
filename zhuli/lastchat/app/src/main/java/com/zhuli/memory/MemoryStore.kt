@@ -170,7 +170,7 @@ class MemoryStore(private val db: SQLiteDatabase) {
                     "WHERE e.memory_id=? AND s.independent_key=? LIMIT 1",
                 arrayOf(existing.toString(), independentKey),
             ).use { it.moveToFirst() }
-            if (sameSource) return InsertResult.Duplicate
+            if (sameSource) return InsertResult.Duplicate(existing)
 
             val sourceId = insertSource(d, draft.source, draft.excerpt, rawText, now)
             addEvidence(d, existing, sourceId, EvidenceRole.SUPPORTING, now)

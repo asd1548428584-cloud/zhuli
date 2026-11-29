@@ -362,8 +362,12 @@ sealed class InsertResult {
     /** 内容本身不合格（敏感/空/超长），未写入。 */
     data class Rejected(val reason: RejectReason) : InsertResult()
 
-    /** 完全等价的一条已存在（同值同来源），无任何副作用。 */
-    data object Duplicate : InsertResult()
+    /**
+     * 完全等价的一条已存在（同值同来源），无任何副作用。
+     * [id] 是**实际命中**的既有记忆 ID：迁移器必须用它填 idMap，
+     * 不能再插入后按 subject/predicate/value 模糊反查（会跨历史状态串 ID）。
+     */
+    data class Duplicate(val id: Long) : InsertResult()
 }
 
 /** 软删结果（3 个变体）。 */

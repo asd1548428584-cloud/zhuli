@@ -472,4 +472,86 @@ class MemoryMigratorTest {
         assertTrue(r.unmappedVectors > 0 && r.rebuildQueued > 0)
         db.close()
     }
+
+    // ---------------------------------------------------------------- Duplicate ID 精确映射
+
+    @Test fun `DUP ACTIVE 与 DELETED 同内容同来源各自保留正确 ID`() {
+        val db = fixture()
+        fact(db, 1, "同内容地址", status = "ACTIVE")
+        fact(db, 2, "同内容地址", status = "DELETED")
+        run(db)
+        val pairs = db.rawQuery("SELECT id, status FROM $T_MEM_ITEM ORDER BY status", null).use { c ->
+            val out = HashMap<String, Int>()
+            while (c.moveToNext()) out[c.getString(1)] = c.getInt(0)
+            out
+        }
+        assertNotEquals(pairs["ACTIVE"], pairs["DELETED"])
+        db.close()
+    }
+
+    @Test fun `DUP ACTIVE 同来源重复时 idMap 指向 ACTIVE 而非 DELETED`() {
+        val db = fixture()
+        fact(db, 1, "同内容地址", status = "ACTIVE")
+        fact(db, 2, "同内容地址", status = "ACTIVE")   // Duplicate
+        fact(db, 3, "同内容地址", status = "DELETED")  // 同名干扰项
+        vector(db, 1, "hash-2gram-v1")
+        vector(db, 2, "semantic-v2")
+        run(db)
+        val activeId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE status='ACTIVE'")
+        val deletedId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE status='DELETED'")
+        val vecId = scalar(db, "SELECT fact_id FROM zhuli_fact_vec")
+        assertEquals("Duplicate 的向量必须挂在 ACTIVE 新 ID 上", activeId, vecId)
+        assertNotEquals(deletedId, vecId)
+        db.close()
+    }
+
+    @Test fun `DUP DELETED 同来源重复时 idMap 指向 DELETED 而非 ACTIVE`() {
+        val db = fixture()
+        fact(db, 1, "同内容地址", status = "DELETED")
+        fact(db, 2, "同内容地址", status = "DELETED")   // Duplicate
+        fact(db, 3, "同内容地址", status = "ACTIVE")    // 同名干扰项
+        vector(db, 1, "hash-2gram-v1")
+        vector(db, 2, "semantic-v2")
+        run(db)
+        val deletedId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE status='DELETED'")
+        val activeId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE status='ACTIVE'")
+        val vecId = scalar(db, "SELECT fact_id FROM zhuli_fact_vec")
+        assertEquals("Duplicate 的向量必须挂在 DELETED 新 ID 上", deletedId, vecId)
+        assertNotEquals(activeId, vecId)
+        db.close()
+    }
+
+    @Test fun `DUP 两种状态的向量分别关联各自新记忆 ID`() {
+        val db = fixture()
+        fact(db, 1, "同内容地址", status = "ACTIVE")
+        fact(db, 2, "同内容地址", status = "DELETED")
+        vector(db, 1, "hash-2gram-v1")
+        vector(db, 2, "semantic-v2")
+        run(db)
+        val activeId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE status='ACTIVE'")
+        val deletedId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE status='DELETED'")
+        fun vecSpace(id: Int) = db.rawQuery("SELECT space FROM zhuli_fact_vec WHERE fact_id=$id", null).use { c ->
+            if (c.moveToFirst()) c.getString(0) else ""
+        }
+        val activeVec = vecSpace(activeId)
+        val deletedVec = vecSpace(deletedId)
+        assertEquals("hash-2gram-v1", activeVec)
+        assertEquals("semantic-v2", deletedVec)
+        db.close()
+    }
+
+    @Test fun `DUP SUPERSEDED 指向多状态目标时仍映射正确状态的 ID`() {
+        val db = fixture()
+        fact(db, 10, "老值", status = "SUPERSEDED", supersededBy = 30)
+        fact(db, 30, "新值", status = "ACTIVE")
+        fact(db, 40, "新值", status = "ACTIVE")   // Duplicate，应映射回 ACTIVE
+        fact(db, 50, "新值", status = "DELETED")  // 同名不同状态
+        run(db)
+        val oldId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE value='老值'")
+        val activeId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE value='新值' AND status='ACTIVE'")
+        val deletedId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE value='新值' AND status='DELETED'")
+        assertEquals(activeId, scalar(db, "SELECT superseded_by FROM $T_MEM_ITEM WHERE id=$oldId"))
+        assertNotEquals(deletedId, scalar(db, "SELECT superseded_by FROM $T_MEM_ITEM WHERE id=$oldId"))
+        db.close()
+    }
 }

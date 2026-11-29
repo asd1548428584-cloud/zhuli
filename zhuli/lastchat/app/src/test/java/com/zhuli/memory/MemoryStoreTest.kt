@@ -55,7 +55,7 @@ class MemoryStoreTest {
         val ref = SourceRef.notification(42L)
         store.insert(draft("同一地址", ref), 1_000L)
         val r = store.insert(draft("同一地址", ref), 2_000L)
-        assertEquals(InsertResult.Duplicate, r)
+        assertTrue("Duplicate 应携带实际命中的 ID", r is InsertResult.Duplicate && r.id > 0)
         assertEquals(1, store.countActive())
     }
 
