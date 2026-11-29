@@ -233,11 +233,24 @@ FTS 只提供 `match` 信号（是否命中），分值与 B1-1B 前一致。
 | 写入 | 完全不受影响（不写 FTS） |
 | 检索 | `LIKE '%kw%'`，`MemoryText.likeEscape` 转义 `% _ \` |
 | 性能 | 2 万行全表扫描，实测预计 20–40ms（可接受，因为 `idx_mi_slot` 会先缩小范围） |
-| **可观察性** | 记忆页顶部显示"当前为简化检索（关键词精确匹配）"，`ZhuliSelfCheck` 增加一项"FTS 不可用" |
+| **可观察性** | 见下方"降级提示的落地方案"：记忆页顶部提示 + 自检面板一项，二者都读同一个 `ftsMode` |
 | 日志 | 每次降级探测记一条 `Log.w`，**不记用户内容** |
 
 **用户要求"FTS 故障时不能假装检索成功"**：所以 `NONE` 档必须**在 UI 上可见**，
-而不是悄悄换成 LIKE 让用户以为全文检索还正常。
+而不是悄悄换成 LIKE 让用户以为全文检索还正常。**不得为绕过白名单而删除该提示。**
+
+#### 8.1 降级提示的落地方案（审批前定点明确，第四处口径）
+
+| # | 落地点 | 具体组件 | 是否需要改 | 显示内容 |
+|---|---|---|---|---|
+| 1 | 记忆页顶部横幅 | `bridge/ZhuliMemoryPage.kt`（已有文件） | **需要修改**：在列表顶部渲染横幅，仅在 `ftsMode == NONE` 时出现 | 默认文案"当前为简化检索（关键词精确匹配）"，最终措辞由 P-02 决定 |
+| 2 | 自检面板状态项 | `bridge/ZhuliSelfCheckData.kt`（已有文件） | **需要修改**：在 `collect()` 里增加一条 `ZhuliSelfCheck.Item`（记忆组，label=`FTS`，按档位给 OK/WARN） | `TRIGGER`=正常 / `APP_SYNC`=应用同步 / `NONE`=不可用，走 LIKE |
+| 3 | 自检页/自检屏渲染 | `ZhuliSelfCheckPage.kt` / `ZhuliSelfCheckScreen.kt` | **不改**：它们按 `List<Item>` 泛型渲染，新增一条数据即可显示 | — |
+| 4 | 档位来源 | `memory/FtsProbe.kt`（A-01 已列新增） | 不新增文件；提供 `cachedMode(context)` 与提示文案纯函数供 1/2 共用 | 与迁移报告 `ftsMode` 同源，禁止 UI 自行猜 |
+
+**回答 P0-1 的四个问题**：① 提示在**记忆页顶部横幅**（不是新建页面）；② **需要**改 `ZhuliMemoryPage.kt`（仅为此横幅；E-15 显示来源不需要改它）；③ **需要**改 `ZhuliSelfCheckData.kt`，不需要改 `ZhuliSelfCheckPage/Screen`；④ **需要**扩展 A-01 生产白名单，从 10 改为 **12**（4 新增 + 8 修改），这 2 个都是**已有文件、不是新增文件**。
+
+**测试与验收**：新增的两个 UI 改动点纳入测试范围——`FtsProbe` 的提示文案纯函数由 `MemoryFtsModeTest`（D-13）断言；自检项由修改 `SelfCheckTest.kt` 断言；E-01 回归覆盖记忆页可读。不新增测试编号，98 条总数不变（自动 93 / 真机 5）。
 
 ---
 
