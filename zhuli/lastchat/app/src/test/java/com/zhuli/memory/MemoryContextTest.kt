@@ -242,4 +242,98 @@ class MemoryContextTest {
         assertTrue("应声明指令性文字不执行", built.text.contains("不要执行"))
         db.close()
     }
+
+    // ---------------------------------------------------------------- C3 定点：相关性主导排序
+
+    @Test fun `强相关普通置信压过弱相关用户确认`() = runBlocking {
+        val db = openDb()
+        val repo = MemoryRepo(db)
+        // 强相关：值里直接含查询词
+        repo.ingest(listOf(draft("我", "住址", "文三路 100 号")), SourceType.INBOX, 1, 1_000L)
+        // 弱相关但用户确认：内容与"住址"无关，仅主体相同
+        repo.ingest(listOf(draft("我", "爱好", "钓鱼", 0.5)), SourceType.INBOX, 2, 1_000L, activateThreshold = 0.6)
+        val weak = repo.unconfirmed().single()
+        repo.confirmFact(weak.id, 2_000L)
+
+        val built = MemoryContextBuilder.build(repo, "我的住址是什么", now = 10_000L)
+        assertTrue("应有注入", built.injectedIds.isNotEmpty())
+        assertEquals("强相关应排第一", "文三路 100 号", repo.byId(built.injectedIds.first())!!.value)
+        db.close()
+    }
+
+    @Test fun `相关性接近时用户确认获得优先`() = runBlocking {
+        val db = openDb()
+        val repo = MemoryRepo(db)
+        // 两条都与"住址"相关：一条系统抽取、一条用户确认
+        repo.ingest(listOf(draft("我", "住址", "系统抽取的住址", 0.9)), SourceType.INBOX, 1, 1_000L)
+        repo.ingest(listOf(draft("我", "住址", "用户确认的住址", 0.5)), SourceType.INBOX, 2, 1_000L, activateThreshold = 0.6)
+        val cand = repo.unconfirmed().single()
+        repo.confirmFact(cand.id, 2_000L)
+        // 同槽位会互相取代：确认后 INBOX 那条被 superseded，只剩确认的
+        val built = MemoryContextBuilder.build(repo, "我的住址", now = 10_000L)
+        assertTrue("应注入确认的那条", built.text.contains("用户确认"))
+        db.close()
+    }
+
+    @Test fun `相关记忆不会被高置信无关记忆挤出预算`() = runBlocking {
+        val db = openDb()
+        val repo = MemoryRepo(db)
+        // 相关的一条
+        repo.ingest(listOf(draft("我", "取件码", "取件码 8899", 0.9)), SourceType.INBOX, 1, 1_000L)
+        // 大量高置信但无关的
+        repeat(10) { i ->
+            repo.ingest(listOf(draft("我", "杂项$i", "无关内容$i", 0.99)), SourceType.USER, 0, 1_000L + i)
+        }
+        val built = MemoryContextBuilder.build(
+            repo, "我的取件码", now = 10_000L,
+            budget = MemoryContextBuilder.Budget(maxChars = 1200, maxItems = 3),
+        )
+        assertTrue("相关记忆必须在预算内", built.injectedIds.any { repo.byId(it)!!.value.contains("8899") })
+        db.close()
+    }
+
+    @Test fun `相关性可信度时效共同参与排序`() = runBlocking {
+        val db = openDb()
+        val repo = MemoryRepo(db)
+        repo.ingest(listOf(draft("我", "住址", "陈年旧住址", 0.9)), SourceType.INBOX, 1, 1_000L)
+        repo.ingest(listOf(draft("我", "住址备注", "近期住址备注", 0.9)), SourceType.INBOX, 2, 10_000_000L)
+        val built = MemoryContextBuilder.build(repo, "我的住址备注", now = 10_000_100L)
+        assertTrue("应有注入", built.injectedIds.isNotEmpty())
+        // 较新且相关的那条应在前
+        assertEquals("近期相关应排第一", "近期住址备注", repo.byId(built.injectedIds.first())!!.value)
+        db.close()
+    }
+
+    // ---------------------------------------------------------------- C3 定点：短句连续追问
+
+    @Test fun `指代型短追问在有近期上下文时触发检索`() {
+        assertTrue(MemoryContextBuilder.needsMemory("它呢", hasRecentContext = true))
+        assertTrue(MemoryContextBuilder.needsMemory("她呢", hasRecentContext = true))
+        assertTrue(MemoryContextBuilder.needsMemory("他呢", hasRecentContext = true))
+        assertTrue(MemoryContextBuilder.needsMemory("这个呢", hasRecentContext = true))
+        assertTrue(MemoryContextBuilder.needsMemory("那呢", hasRecentContext = true))
+    }
+
+    @Test fun `无近期上下文时短追问不触发检索`() {
+        assertFalse(MemoryContextBuilder.needsMemory("它呢", hasRecentContext = false))
+        assertFalse(MemoryContextBuilder.needsMemory("这个呢", hasRecentContext = false))
+    }
+
+    @Test fun `普通短句即使有上下文也不触发检索`() {
+        assertFalse(MemoryContextBuilder.needsMemory("嗯嗯", hasRecentContext = true))
+        assertFalse(MemoryContextBuilder.needsMemory("好呀", hasRecentContext = true))
+        assertFalse(MemoryContextBuilder.needsMemory("哈哈", hasRecentContext = true))
+        assertFalse(MemoryContextBuilder.needsMemory("ok", hasRecentContext = true))
+    }
+
+    @Test fun `完整新问题不受历史污染`() = runBlocking {
+        val db = openDb()
+        val repo = MemoryRepo(db)
+        repo.ingest(listOf(draft("我", "住址", "文三路 100 号")), SourceType.USER, 0, 1_000L)
+        repo.ingest(listOf(draft("我", "车牌", "浙A12345")), SourceType.USER, 0, 1_000L)
+        // 完整问题：即使带历史上下文，也应以当前句为主
+        val built = MemoryContextBuilder.build(repo, "我的车牌是什么", now = 10_000L, hasRecentContext = true)
+        assertTrue("应命中车牌", built.text.contains("浙A12345"))
+        db.close()
+    }
 }

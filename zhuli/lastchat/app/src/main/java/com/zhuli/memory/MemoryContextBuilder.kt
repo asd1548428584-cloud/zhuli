@@ -54,12 +54,31 @@ object MemoryContextBuilder {
      * 口径：宁可少检索也不要硬塞。寒暄、纯算式、极短输入直接跳过；
      * 其余（尤其是含"我/我的/之前/上次/那个"等指向个人信息的说法）都检索一次。
      */
-    fun needsMemory(query: String): Boolean {
+    /**
+     * 指代型短追问（它呢 / 他呢 / 她呢 / 那呢 / 这个呢…）。
+     * 这类输入自身没有信息量，但**指向**上一句里的对象，必须允许走近期上下文检索。
+     */
+    private val PRONOUN_FOLLOWUP = Regex(
+        "^(?:它|他|她|它们|他们|她们|那|这|这个|那个|这件|那件|上面那个|刚才那个)(?:呢|呢？|怎么样|如何)?[？?]?$",
+    )
+
+    /**
+     * 这条用户输入是否值得检索长期记忆。
+     *
+     * 口径：宁可少检索也不要硬塞。寒暄、纯算式、无意义短句直接跳过；
+     * 但**指代型短追问**在有近期上下文时必须检索（否则「它呢」永远查不到东西）。
+     */
+    fun needsMemory(query: String, hasRecentContext: Boolean = false): Boolean {
         val q = query.trim()
         if (q.isEmpty()) return false
+        if (PURE_COMPUTE.matches(q)) return false
+        // 指代型短追问（它呢/这个呢/那呢…）：**必须**有近期上下文才放行 ——
+        // 放在长度判断之前，因为「这个呢」是 3 字，否则会落到下面的「完整问题」分支被误放行。
+        if (PRONOUN_FOLLOWUP.matches(q)) return hasRecentContext
+        // 其余极短输入（嗯/呀/哈哈/好）一律跳过
         if (q.length <= 2) return false
         if (CHITCHAT.any { q.equals(it, ignoreCase = true) }) return false
-        if (PURE_COMPUTE.matches(q)) return false
+        // 完整新问题：正常检索
         return true
     }
 
@@ -76,8 +95,9 @@ object MemoryContextBuilder {
         now: Long,
         budget: Budget = Budget(),
         vectorSearch: (suspend (String) -> List<FactHit>)? = null,
+        hasRecentContext: Boolean = false,
     ): Built {
-        if (!needsMemory(query)) return Built("", emptyList(), emptyList())
+        if (!needsMemory(query, hasRecentContext)) return Built("", emptyList(), emptyList())
 
         val hits = try {
             val viaVector = vectorSearch?.invoke(query)?.takeIf { it.isNotEmpty() }
@@ -95,16 +115,25 @@ object MemoryContextBuilder {
             repo.conflicts().flatMap { (a, b) -> listOf(a.slot, b.slot) }.toSet()
         }.getOrDefault(emptySet())
 
+        // 排序：**相关性主导**，可信度与时效作为加权项 —— 不是取代相关性。
+        // 纯按 basis 排会让"弱相关的用户确认事实"压过"强相关事实"，那是错的：
+        // 用户问的问题先得是一个相关的事，才谈得上它有多可信。
         val picked = hits
             .asSequence()
             .filter { it.fact.status == FactStatus.ACTIVE }      // 只注当前有效事实
-            .mapNotNull { h -> sanitize(h.fact)?.let { Picked(h.fact, it, bases[h.fact.id] ?: "") } }
+            .mapNotNull { h ->
+                sanitize(h.fact)?.let { Picked(h.fact, it, bases[h.fact.id] ?: "", h.score) }
+            }
+            .map { it to finalRank(it, now) }
             .sortedWith(
-                // 可信度优先：用户确认 > 用户陈述 > 外部验证 > 系统抽取 > 模型推断
-                compareByDescending<Picked> { basisRank(it.basis) }
-                    .thenByDescending { it.fact.confidence }
-                    .thenByDescending { it.fact.observedAt },
+                // 最终分 = 相关性 + 可信度加成 + 时效加成
+                compareByDescending<Pair<Picked, Double>> { it.second }
+                    .thenByDescending { it.first.score }
+                    .thenByDescending { it.first.fact.observedAt },
             )
+            .map { it.first }
+            // 预算截断用**最终排序**结果（先按相关性+可信度排完再截断，
+            // 不是先按可信度截断候选再考虑相关性）
             .take(budget.maxItems)
             .toList()
 
@@ -119,7 +148,40 @@ object MemoryContextBuilder {
         /** 已脱敏的展示值。 */
         val safeValue: String,
         val basis: String,
+        /**
+         * 检索相关性分（[FactHit.score]，由 MemoryRanker 综合字面/实体/时效/置信算出）。
+         * **必须保留**：早期实现把它丢了，只用 confidence_basis 与 confidence 排序，
+         * 导致弱相关的用户确认记忆压过强相关记忆。
+         */
+        val score: Double,
     )
+
+    /**
+     * 最终排序分 = 相关性（主导） + 可信度加成 + 时效加成。
+     *
+     * 权重必须让**相关性压得住可信度**：
+     * 强相关普通置信（score≈0.6）应排弱相关用户确认（score≈0.1）之前。
+     * 故 relevanceFactor 量级 ~1.0，basis 加成上限 0.25，时效上限 0.10 ——
+     * 只有两条相关性接近时，可信度才起决定作用。
+     */
+    private fun finalRank(p: Picked, now: Long): Double {
+        val relevance = p.score.coerceIn(0.0, 1.0) * 1.0
+        val trust = basisRank(p.basis) / 20.0                       // 0..0.25
+        val recency = recencyBonus(p.fact.observedAt, now)           // 0..0.10
+        return relevance + trust + recency
+    }
+
+    /** 时效加成：7 天内 +0.10，30 天内 +0.06，一年内 +0.02，更早为 0。 */
+    private fun recencyBonus(observedAt: Long, now: Long): Double {
+        if (observedAt <= 0L || now <= observedAt) return 0.05
+        val days = (now - observedAt) / 86_400_000.0
+        return when {
+            days <= 7 -> 0.10
+            days <= 30 -> 0.06
+            days <= 365 -> 0.02
+            else -> 0.0
+        }
+    }
 
     private fun basisRank(basis: String): Int = when (basis) {
         ConfidenceBasis.USER_CONFIRMED.name -> 5

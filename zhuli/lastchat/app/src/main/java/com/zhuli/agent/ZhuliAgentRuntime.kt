@@ -77,9 +77,20 @@ object ZhuliAgentRuntime : KoinComponent {
                     vectorSearch = { q ->
                         _memory.hybridSearch(q, gate.active(), now, 12)
                     },
+                    // 有过往消息才允许「它呢/她呢」这类指代型短追问触发检索
+                    hasRecentContext = recentGoals.any { it.isNotBlank() && it.trim() != query.trim() },
                 )
-                // 只记「实际注入」的使用统计；不改 status/confidence/basis
+                // 追溯：命中 ≠ 注入。只把**实际写进上下文**的记忆记成「用过」
+                // （touchUsed 只动 last_used_at/times_retrieved，不改 status/confidence/basis）。
+                // 命中但被预算/状态/敏感度筛掉的，不进使用统计 —— 否则统计会被虚高。
                 runCatching { _memory.touchUsed(built.injectedIds, now) }
+                if (built.hitIds.size > built.injectedIds.size) {
+                    com.zhuli.core.ZhuliLog.i(
+                        "zhuli.memory",
+                        "memory ctx: hit=${built.hitIds.size} injected=${built.injectedIds.size} " +
+                            "chars=${built.text.length}",
+                    )
+                }
                 built.text
             }
             _loop = AgentLoop(
