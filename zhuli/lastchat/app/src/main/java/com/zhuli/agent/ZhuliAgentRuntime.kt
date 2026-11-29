@@ -64,9 +64,28 @@ object ZhuliAgentRuntime : KoinComponent {
                 ),
                 onEvent = { msg -> com.zhuli.core.ZhuliLog.i("zhuli.agent", msg) },
             )
+            // C3：长期记忆注入生产实现 —— 检索走 MemoryRepo（字面 FTS/LIKE + 向量混合 +
+            // MemoryRanker 打分），筛选/排序/预算/文本化走 MemoryContextBuilder。
+            // 用 gate.active() 惰性取当前向量源：Gemma 不可用时自动退哈希，再不行 builder 内部
+            // 降级为纯字面检索；任何异常都吞成空串，绝不让对话挂掉。
+            val memoryCtx = MemoryContextProvider { query, recentGoals, now ->
+                val expanded = expandQuery(query, recentGoals)
+                val built = com.zhuli.memory.MemoryContextBuilder.build(
+                    repo = _memory,
+                    query = expanded,
+                    now = now,
+                    vectorSearch = { q ->
+                        _memory.hybridSearch(q, gate.active(), now, 12)
+                    },
+                )
+                // 只记「实际注入」的使用统计；不改 status/confidence/basis
+                runCatching { _memory.touchUsed(built.injectedIds, now) }
+                built.text
+            }
             _loop = AgentLoop(
                 router = _router, tools = _tools, store = _store, policy = PolicyEngine(),
                 onEvent = { msg -> com.zhuli.core.ZhuliLog.i("zhuli.agent", msg) },
+                memoryContext = memoryCtx,
             )
             // 上次进程没跑完的任务不能留在 RUNNING —— 恢复时从 PAUSED 接着跑
             _store.markOrphansPaused(System.currentTimeMillis())
@@ -78,6 +97,28 @@ object ZhuliAgentRuntime : KoinComponent {
             // 存量事实补建向量索引（异步，绝不在初始化线程里跑模型）
             com.zhuli.memory.MemoryIndexer.requestIndex()
         }
+    }
+
+    /**
+     * C3：把「当前问题 + 最近几条用户消息」合成检索查询。
+     *
+     * 目的：用户说「那它到哪了」「她的电话呢」这类**代词/简称/连续追问**时，单看当前句
+     * 检索不到任何东西。做法很保守 —— 当前问题始终排在最前（主依据），最近消息只在
+     * 当前句很短（≤8 字）或含代词时才追加，避免长句被旧上下文污染。
+     */
+    private fun expandQuery(query: String, recentGoals: List<String>): String {
+        val q = query.trim()
+        if (q.isEmpty()) return q
+        val pronoun = Regex("它|他|她|这个|那个|这件|那件|上面|刚才|之前|上次|还是|再")
+        val short = q.length <= 8
+        if (!short && !pronoun.containsMatchIn(q)) return q
+        // 取最近两条、且不是当前句本身的，去重后追加
+        val extra = recentGoals
+            .filter { it.trim().isNotBlank() && it.trim() != q }
+            .takeLast(2)
+            .distinct()
+        if (extra.isEmpty()) return q
+        return (listOf(q) + extra).joinToString(" ")
     }
 
     /** UI 取用的是同一个实例，不再每次 new 出一个没有授权/并发状态的空壳。 */

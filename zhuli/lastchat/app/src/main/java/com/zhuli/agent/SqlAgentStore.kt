@@ -94,6 +94,24 @@ class SqlAgentStore(private val db: Db) : AgentStore {
         "SELECT COUNT(*) FROM ${Db.TABLE_STEP} WHERE ${Db.COL_AS_TASK}=?", arrayOf(taskId)
     ).use { c -> if (c.moveToNext()) c.getInt(0) else 0 }
 
+    /**
+     * C3：最近几条来自聊天的用户目标（旧→新），供记忆检索识别代词/简称/连续追问。
+     *
+     * 为什么不用 sessionId：会话标识存在 pending_call 的 TaskContext 信封里（JSON），
+     * 不是独立列，按它过滤要反序列化全表。单用户手机场景下「最近几条 chat 目标」
+     * 已经能覆盖代词所指，且开销可忽略。
+     */
+    override fun recentGoals(sessionId: String, limit: Int): List<String> {
+        if (limit <= 0) return emptyList()
+        return db.readableDatabase.rawQuery(
+            "SELECT ${Db.COL_T_GOAL} FROM ${Db.TABLE_TASK} WHERE ${Db.COL_T_ORIGIN}='chat' " +
+                "ORDER BY ${Db.COL_T_CREATED} DESC LIMIT $limit",
+            null,
+        ).use { c ->
+            buildList { while (c.moveToNext()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { add(it) } }
+        }.reversed()   // 旧→新，读起来像对话
+    }
+
     override fun recent(limit: Int): List<AgentTask> = list(
         "ORDER BY ${Db.COL_T_CREATED} DESC LIMIT $limit", emptyArray()
     )

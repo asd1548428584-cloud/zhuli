@@ -187,6 +187,12 @@ interface AgentStore {
     fun recent(limit: Int = 50): List<AgentTask>
     fun active(): List<AgentTask>
 
+    /**
+     * C3：同一会话最近几条**用户目标**（新→旧），供记忆检索识别代词/简称/连续追问。
+     * 默认空实现：不想改测试替身也能编译；SqlAgentStore 覆盖为真实查询。
+     */
+    fun recentGoals(sessionId: String, limit: Int): List<String> = emptyList()
+
     /** 同目标、同来源、时间窗内的活跃任务，用于防重复执行。 */
     fun findActiveByDedupeKey(key: String, since: Long): AgentTask?
 

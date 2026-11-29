@@ -246,6 +246,32 @@ class MemoryRepo(private val db: Db) {
         val capturedAt: Long,
     )
 
+    /**
+     * 批量取 [ConfidenceBasis]（C3 注入用）：注入文本要标明"用户确认 / 用户陈述 / 系统抽取 /
+     * 模型推断"，只靠投影后的 [SourceType] 四值不足以区分前两者。
+     */
+    fun bases(ids: List<Long>): Map<Long, String> {
+        if (ids.isEmpty()) return emptyMap()
+        val marks = ids.joinToString(",") { "?" }
+        val out = HashMap<Long, String>(ids.size)
+        db.readableDatabase.rawQuery(
+            "SELECT id, confidence_basis FROM ${T_MEM_ITEM} WHERE id IN ($marks)",
+            ids.map { it.toString() }.toTypedArray(),
+        ).use { c ->
+            while (c.moveToNext()) out[c.getLong(0)] = c.getString(1) ?: ""
+        }
+        return out
+    }
+
+    /**
+     * C3：记「这些记忆被模型上下文用过」——只动使用统计，**绝不**改 status/confidence/basis。
+     * 「模型用过」≠「用户再次确认」，这两件事必须分开记账。
+     */
+    fun touchUsed(ids: List<Long>, now: Long) {
+        if (ids.isEmpty()) return
+        runCatching { store().touchUsed(ids, now) }
+    }
+
     /** 用户确认一条待确认事实 → ACTIVE，并进入向量索引队列。 */
     fun confirmFact(id: Long, now: Long): Boolean {
         val f = byId(id) ?: return false

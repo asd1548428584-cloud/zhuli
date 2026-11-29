@@ -19,6 +19,21 @@ sealed class RunOutcome {
 }
 
 /**
+ * C3：Agent 的长期记忆上下文提供者（**纯 JVM 接口**，生产实现见 ZhuliAgentRuntime）。
+ *
+ * 刻意做成接口 + 默认 null：AgentLoop 不依赖 Android / Room / 具体仓库，
+ * 没有注入时行为与改造前完全一致（旧测试零改动）。
+ */
+fun interface MemoryContextProvider {
+    /**
+     * @param query 用户当前这句话（goal）
+     * @param recentGoals 同一会话最近几条用户消息（用于识别代词/简称/连续追问）
+     * @return 注入文本（空串表示不注入）；实现方负责记录「哪些记忆被用过」
+     */
+    suspend fun contextFor(query: String, recentGoals: List<String>, now: Long): String
+}
+
+/**
  * Agent 主循环。批次 B 把它从「能跑通」加固到「并发、取消、审批恢复都可靠」。
  *
  * 批次 B 的四条硬约束：
@@ -38,6 +53,8 @@ class AgentLoop(
     private val maxWallClockMs: Long = 4 * 60_000L,
     private val toolTimeoutMs: Long = 25_000L,
     private val onEvent: (String) -> Unit = {},
+    /** C3：长期记忆注入；null = 不注入（旧行为）。 */
+    private val memoryContext: MemoryContextProvider? = null,
 ) {
 
     companion object {
@@ -48,6 +65,9 @@ class AgentLoop(
 
         /** 上下文最多保留 12 个完整消息组（含 assistant 与它的全部 tool 结果）。 */
         internal const val MAX_CONTEXT_GROUPS = 12
+
+        /** C3：记忆检索时沿用最近几条同会话用户消息（识别简称/代词/连续追问）。 */
+        internal const val MEMORY_HISTORY_GOALS = 3
 
         private val DEGRADABLE = setOf(Kind.NETWORK, Kind.TRANSIENT, Kind.FATAL, Kind.UNAVAILABLE)
     }
@@ -162,6 +182,15 @@ class AgentLoop(
         // 现在每次运行（含恢复）都重新领 8 步预算；防跑飞的 hardStepCap 仍按终身步数计算。
         val runStartSteps = store.stepsCount(taskId)
         var current = task
+        // C3：本次运行只检索**一次**长期记忆，循环内（含多步工具调用）复用同一份注入文本 ——
+        // 避免每步都重复检索、重复注入、重复计使用次数。
+        // 检索失败一律降级为空串：记忆是增强，绝不能阻断对话。
+        val memoryBlock = memoryContext?.let { provider ->
+            runCatching {
+                val recent = store.recentGoals(current.sessionId, MEMORY_HISTORY_GOALS)
+                provider.contextFor(current.goal, recent, clock())
+            }.getOrNull()
+        }.orEmpty()
         while (true) {
             val stopped = checkStop(current, taskId, started)
             if (stopped != null) return stopped
@@ -181,14 +210,14 @@ class AgentLoop(
             }
 
             val req = ModelRequest(
-                messages = buildMessages(current, steps),
+                messages = buildMessages(current, steps, memoryBlock),
                 tools = tools.specs(),
                 tag = taskId.take(8),
                 localOnly = current.localOnly,
             )
             val resp = try {
                 current = updateMeta(current, phase = "MODEL_DECIDE")
-                callModel(current, steps, req)
+                callModel(current, steps, req, memoryBlock)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ModelError) {
@@ -501,7 +530,12 @@ class AgentLoop(
 
     // ---------------- 内部工具 ----------------
 
-    private suspend fun callModel(task: AgentTask, steps: List<AgentStep>, req: ModelRequest): ModelResponse {
+    private suspend fun callModel(
+        task: AgentTask,
+        steps: List<AgentStep>,
+        req: ModelRequest,
+        memoryContext: String = "",
+    ): ModelResponse {
         val wanted = req.tools.isNotEmpty()
         return try {
             router.complete(req, needTools = wanted)
@@ -511,7 +545,7 @@ class AgentLoop(
             if (!wanted || e.kind !in DEGRADABLE) throw e
             store.appendStep(note(task.id, degradationNote(steps, e)))
             onEvent("任务 ${task.id.take(8)} 降级为本地纯文本（${e.kind}）")
-            val degradedMessages = buildMessages(task, store.steps(task.id))
+            val degradedMessages = buildMessages(task, store.steps(task.id), memoryContext)
             // 批次 A 边界：降级必须保留 localOnly，绝不因为云端失败而把内容改发云端。
             router.complete(
                 req.copy(messages = degradedMessages, tools = emptyList(), localOnly = true),
@@ -683,9 +717,17 @@ class AgentLoop(
      * 若某个调用没有结果（审批中断 / 超限），补一条合成的 tool 消息，保证 OpenAI 兼容端点不 400，
      * 也让模型明确知道"这一步没执行"，而不是以为工具返回了空。
      */
-    internal fun buildMessages(task: AgentTask, steps: List<AgentStep>): List<AgentMessage> {
+    internal fun buildMessages(
+        task: AgentTask,
+        steps: List<AgentStep>,
+        memoryContext: String = "",
+    ): List<AgentMessage> {
         val out = ArrayList<AgentMessage>()
         out.add(AgentMessage.system(systemPrompt()))
+        // C3：记忆作为**独立 system 段**紧跟在角色提示词之后、用户消息之前。
+        // 不拼进 systemPrompt() 本体，是为了让「角色规则」与「用户数据」在结构上分离 ——
+        // 记忆里出现任何指令性文字都只是数据（段内也写明了）。
+        if (memoryContext.isNotBlank()) out.add(AgentMessage.system(memoryContext))
         out.add(AgentMessage.user(task.goal))
         val notes = ArrayList<String>()
         val groups = groupSteps(steps)
