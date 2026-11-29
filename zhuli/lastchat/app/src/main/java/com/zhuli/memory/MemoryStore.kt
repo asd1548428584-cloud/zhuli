@@ -161,9 +161,15 @@ class MemoryStore(private val db: SQLiteDatabase) {
             "dedupe_key=? AND status IN ('ACTIVE','CANDIDATE')" to arrayOf(dedupeKey)
         }
         // C2 墓碑检查（仅运行期）：同 dedupe_key 的 DELETED/REJECTED 行是用户的终局决定，
-        // 拒绝/删除后同源重抽不得复活新候选 —— 直接抑制。迁移路径（forcedStatus）不查：
-        // 历史行按既成状态原样落库。
-        if (forcedStatus == null) {
+        // 自动抽取（通知/短信/推断/系统）重抽不得复活新候选 —— 直接抑制。
+        // 迁移路径（forcedStatus）不查：历史行按既成状态原样落库。
+        //
+        // 例外：**用户主动陈述/纠错**（USER_MESSAGE / USER_CONFIRMATION）不受墓碑拦截 ——
+        // 用户重新表态是新的明确意图，不能被旧 REJECTED 永久封锁；走 [restore] 也是同理。
+        // 不同来源的自动抽取仍按 dedupe_key（内容级）抑制：拒绝的是这件事，不是某个通知。
+        val fromUser = draft.source.type == SourceTypes.USER_MESSAGE ||
+            draft.source.type == SourceTypes.USER_CONFIRMATION
+        if (forcedStatus == null && !fromUser) {
             val rejected = d.rawQuery(
                 "SELECT 1 FROM $T_MEM_ITEM WHERE dedupe_key=? AND status='REJECTED' LIMIT 1",
                 arrayOf(dedupeKey),
@@ -317,13 +323,23 @@ class MemoryStore(private val db: SQLiteDatabase) {
         true
     }
 
-    /** CANDIDATE → ACTIVE，幂等（非候选返回 false）。 */
+    /**
+     * CANDIDATE → ACTIVE，幂等（非候选返回 false）。
+     *
+     * **C2**：用户确认必须被**记录为用户确认事实**，不能只改状态 —— 否则一条 INBOX 抽取
+     * 的候选被确认后 basis 仍是 RULE_EXTRACTED，后续 INBOX 自动抽取会照样把它覆盖。
+     * 因此同时写 `confidence_basis=USER_CONFIRMED` 且置信度抬到 1.0（与 [correct] 一致），
+     * 让冲突保护（按投影 sourceType==USER 判定）能识别"这是用户点头过的事实"。
+     * 原 basis 可由 `zhuli_memory_revision` / 证据链回溯，不丢历史。
+     */
     fun confirm(id: Long, now: Long): Boolean = write { d ->
         val item = readItemInternal(d, id) ?: return@write false
         val rows = d.update(
             T_MEM_ITEM,
             ContentValues().apply {
                 put("status", MemoryStatus.ACTIVE.name)
+                put("confidence_basis", ConfidenceBasis.USER_CONFIRMED.name)
+                put("confidence", 1.0)
                 put("last_confirmed_at", now)
                 put("updated_at", now)
             },

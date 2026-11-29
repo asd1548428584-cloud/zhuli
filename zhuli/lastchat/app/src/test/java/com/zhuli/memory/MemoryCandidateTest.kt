@@ -184,4 +184,138 @@ class MemoryCandidateTest {
         assertEquals(1, ok)
         db.close()
     }
+
+    // ---------------------------------------------------------------- C2 收尾：确认保护
+
+    @Test fun `INBOX候选经用户确认后受保护 新INBOX值进候选`() {
+        val db = openDb()
+        val repo = repo(db)
+        // INBOX 抽取 → 低置信进候选
+        repo.ingest(listOf(draft("我", "住址", "通知里的地址 A", 0.5)), SourceType.INBOX, 1, 1000L, activateThreshold = 0.6)
+        val cand = repo.unconfirmed().single()
+        // 用户确认 → ACTIVE 且 basis 记为用户确认
+        assertTrue(repo.confirmFact(cand.id, 2000L))
+        val confirmed = repo.byId(cand.id)!!
+        assertEquals(FactStatus.ACTIVE, confirmed.status)
+        assertEquals("确认后来源投影应为 USER（basis=USER_CONFIRMED）", SourceType.USER, confirmed.sourceType)
+
+        // 再来一条不同的 INBOX 值：不得覆盖已确认事实
+        val n = repo.ingest(listOf(draft("我", "住址", "通知里的地址 B", 0.9)), SourceType.INBOX, 2, 3000L)
+        assertEquals("冲突候选应入库", 1, n)
+        val stillActive = repo.byId(cand.id)!!
+        assertEquals("用户确认过的 INBOX 事实不得被覆盖", FactStatus.ACTIVE, stillActive.status)
+        assertEquals("值不变", "通知里的地址 A", stillActive.value)
+        assertTrue("新值进候选", repo.unconfirmed().any { it.value == "通知里的地址 B" })
+        db.close()
+    }
+
+    // ---------------------------------------------------------------- C2 收尾：墓碑粒度
+
+    @Test fun `用户主动重新陈述被拒绝事实可入新记忆`() {
+        val db = openDb()
+        val repo = repo(db)
+        repo.ingest(listOf(draft("我", "住址", "某地址", 0.5)), SourceType.INBOX, 1, 1000L, activateThreshold = 0.6)
+        val cand = repo.unconfirmed().single()
+        assertTrue(repo.rejectFact(cand.id, 2000L))
+        // 自动重抽：抑制
+        assertEquals(0, repo.ingest(listOf(draft("我", "住址", "某地址", 0.9)), SourceType.INBOX, 1, 3000L))
+        // 用户主动陈述同一事实：不受墓碑拦截（新的明确用户意图）
+        val userN = repo.ingest(listOf(draft("我", "住址", "某地址", 0.95)), SourceType.USER, 0, 4000L)
+        assertEquals("用户主动重新陈述应可入新记忆", 1, userN)
+        assertTrue("用户陈述应成为 ACTIVE", repo.activeOf("我", "住址").any { it.value == "某地址" })
+        db.close()
+    }
+
+    @Test fun `删除后可恢复且与拒绝不混淆`() {
+        val db = openDb()
+        val repo = repo(db)
+        repo.ingest(listOf(draft("我", "工号", "E-1", 0.5)), SourceType.INBOX, 1, 1000L, activateThreshold = 0.6)
+        val c1 = repo.unconfirmed().single()
+        assertTrue(repo.confirmFact(c1.id, 2000L))
+        // 删除（可恢复语义）
+        repo.deleteFact(c1.id, 3000L)
+        assertEquals(FactStatus.DELETED, repo.byId(c1.id)!!.status)
+        // 删除后自动重抽：抑制（DELETED_WITHOUT_RESTORE）
+        assertEquals(0, repo.ingest(listOf(draft("我", "工号", "E-1", 0.9)), SourceType.INBOX, 1, 4000L))
+        // 但用户主动陈述可重新写入
+        assertEquals(1, repo.ingest(listOf(draft("我", "工号", "E-1", 0.95)), SourceType.USER, 0, 5000L))
+        db.close()
+    }
+
+    // ---------------------------------------------------------------- C2 收尾：事务一致性
+
+    @Test fun `冲突候选与CONFLICTS_WITH关系同事务持久化`() {
+        val db = openDb()
+        val repo = repo(db)
+        repo.ingest(listOf(draft("我", "住址", "确认过的地址", 0.95)), SourceType.USER, 0, 1000L)
+        val activeId = repo.activeOf("我", "住址").single().id
+        repo.ingest(listOf(draft("我", "住址", "冲突的新地址", 0.9)), SourceType.INBOX, 7, 2000L)
+        val candId = repo.unconfirmed().single { it.value == "冲突的新地址" }.id
+        db.close()
+
+        // 重开库验证关系仍在（真实持久化）
+        val db2 = openDb()
+        val rel = db2.readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM ${T_MEM_RELATION} WHERE from_id=? AND to_id=? AND relation='CONFLICTS_WITH'",
+            arrayOf(candId.toString(), activeId.toString()),
+        ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        assertEquals("关系必须持久化", 1, rel)
+        db2.close()
+    }
+
+    // ---------------------------------------------------------------- C2 收尾：索引一致性
+
+    @Test fun `拒绝删除纠错后非ACTIVE不进检索结果`() {
+        val db = openDb()
+        val repo = repo(db)
+        // 拒绝：移出检索
+        repo.ingest(listOf(draft("我", "别名", "被拒绝的别名", 0.5)), SourceType.INBOX, 1, 1000L, activateThreshold = 0.6)
+        val c1 = repo.unconfirmed().single()
+        repo.rejectFact(c1.id, 2000L)
+        assertTrue("拒绝后不得出现在检索", repo.search("被拒绝的别名", 3000L).none { it.fact.id == c1.id })
+
+        // 删除：移出检索
+        repo.ingest(listOf(draft("我", "昵称", "被删除的昵称", 0.5)), SourceType.INBOX, 2, 1000L, activateThreshold = 0.6)
+        val c2 = repo.unconfirmed().single { it.value == "被删除的昵称" }
+        repo.confirmFact(c2.id, 2500L)
+        assertTrue("确认后应可检索", repo.search("被删除的昵称", 3000L).any { it.fact.id == c2.id })
+        repo.deleteFact(c2.id, 3500L)
+        assertTrue("删除后不得出现在检索", repo.search("被删除的昵称", 4000L).none { it.fact.id == c2.id })
+
+        // 纠错：旧值移出、新值可检索
+        repo.ingest(listOf(draft("我", "公司", "旧公司", 0.95)), SourceType.USER, 0, 1000L)
+        val oldFact = repo.activeOf("我", "公司").single()
+        repo.correct(oldFact.id, "新公司", 5000L)
+        assertTrue("纠错后旧值不在有效检索", repo.search("旧公司", 6000L).none { it.fact.value == "旧公司" })
+        assertTrue("纠错后新值可检索", repo.search("新公司", 6000L).any { it.fact.value == "新公司" })
+        db.close()
+    }
+
+    @Test fun `冲突裁决后旧值SUPERSEDED新值ACTIVE`() {
+        val db = openDb()
+        val repo = repo(db)
+        repo.ingest(listOf(draft("我", "住址", "确认过的地址", 0.95)), SourceType.USER, 0, 1000L)
+        val activeId = repo.activeOf("我", "住址").single().id
+        repo.ingest(listOf(draft("我", "住址", "冲突的新地址", 0.9)), SourceType.INBOX, 1, 2000L)
+        val candId = repo.unconfirmed().single { it.value == "冲突的新地址" }.id
+
+        // 用户裁决：保留新值，取代旧值
+        repo.resolveConflict(candId, activeId, 3000L)
+        val keptId = repo.confirmFact(candId, 3100L)
+        assertTrue("确认候选应成功", keptId)
+        assertEquals("新值应 ACTIVE", FactStatus.ACTIVE, repo.byId(candId)!!.status)
+        assertEquals("旧值应 SUPERSEDED", FactStatus.SUPERSEDED, repo.byId(activeId)!!.status)
+        db.close()
+    }
+
+    @Test fun `证据查询含提取依据说明`() {
+        val db = openDb()
+        val repo = repo(db)
+        repo.ingest(listOf(draft("我", "电话", "13400000000")), SourceType.INBOX, 9, 1000L)
+        val fact = repo.activeOf("我", "电话").single()
+        val basis = repo.itemBasis(fact.id)
+        assertTrue("依据说明应含置信度", basis.contains("置信度"))
+        assertTrue("依据说明应标明断言性质", basis.contains("依据"))
+        db.close()
+    }
 }

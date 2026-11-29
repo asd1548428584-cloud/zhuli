@@ -66,6 +66,7 @@ fun ZhuliMemoryScreen() {
     var deleting by remember { mutableStateOf<Fact?>(null) }
     var editValue by remember { mutableStateOf("") }
     var evidenceRows by remember { mutableStateOf<List<MemoryRepo.EvidenceRow>>(emptyList()) }
+    var evidenceBasis by remember { mutableStateOf("") }
     var indexMsg by remember { mutableStateOf("") }
     // A-06：档位与文案都来自 FtsProbe，页面内不内联第二份降级文案。
     val ftsMode by produceState(initialValue = FtsProbe.cachedMode(context), tick) {
@@ -282,6 +283,7 @@ fun ZhuliMemoryScreen() {
                                         TextButton(onClick = {
                                             scope.launch(Dispatchers.IO) {
                                                 evidenceRows = ZhuliAgentRuntime.memory.sourceEvidence(f.id)
+                                                evidenceBasis = ZhuliAgentRuntime.memory.itemBasis(f.id)
                                             }
                                         }) { Text("依据") }
                                     }
@@ -349,10 +351,14 @@ fun ZhuliMemoryScreen() {
 
     evidenceRows.takeIf { it.isNotEmpty() }?.let { rows ->
         AlertDialog(
-            onDismissRequest = { evidenceRows = emptyList() },
+            onDismissRequest = { evidenceRows = emptyList(); evidenceBasis = "" },
             title = { Text("这条记忆的依据（${rows.size} 条来源）") },
             text = {
                 Column(modifier = Modifier.heightIn(max = 320.dp)) {
+                    if (evidenceBasis.isNotBlank()) {
+                        Text(evidenceBasis, style = MaterialTheme.typography.bodySmall)
+                        HorizontalDivider()
+                    }
                     rows.forEach { e ->
                         Column(modifier = Modifier.padding(vertical = 6.dp)) {
                             Text(
@@ -372,7 +378,7 @@ fun ZhuliMemoryScreen() {
                 }
             },
             confirmButton = {
-                TextButton(onClick = { evidenceRows = emptyList() }) { Text("关闭") }
+                TextButton(onClick = { evidenceRows = emptyList(); evidenceBasis = "" }) { Text("关闭") }
             },
         )
     }

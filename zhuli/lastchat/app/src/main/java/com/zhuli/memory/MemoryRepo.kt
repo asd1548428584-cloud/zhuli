@@ -53,65 +53,75 @@ class MemoryRepo(private val db: Db) {
     ): Int {
         if (drafts.isEmpty()) return 0
         val s = store()
+        val txDb = db.writableDatabase
         var inserted = 0
-        loop@ for (d in drafts) {
-            if (d.subject.isBlank() || d.value.isBlank()) continue
-            // 同槽位不同值：低置信度不覆盖高置信度（旧实现的硬规则，门面化后仍须成立）。
-            val slotCurrent = activeOf(d.subject.trim(), d.predicate.trim()).firstOrNull()
-            // C2 冲突策略：自动抽取（INBOX）撞上用户已确认的 ACTIVE 事实时**不自动覆盖** ——
-            // 新候选降级 CANDIDATE + 写 CONFLICTS_WITH 关系，进「待确认/冲突」区让用户裁决。
-            // 用户明确陈述（USER，经 Agent save_fact）仍走原自动取代路径：那是用户自己说的。
-            // 只对「用户确认/用户陈述的事实」保护：INBOX 撞 INBOX 仍按原逻辑自动取代
-            // （外部系统信息更新），否则历史通知流会全部堆成待确认候选。
-            val conflictsWith = slotCurrent != null &&
-                source == SourceType.INBOX &&
-                slotCurrent.sourceType == SourceType.USER &&
-                slotCurrent.value.trim() != d.value.trim()
-            if (slotCurrent != null && !conflictsWith && d.confidence >= activateThreshold &&
-                d.confidence + 0.05 < slotCurrent.confidence
-            ) continue
-            val draft = MemoryDraft(
-                memoryType = MemoryType.FACT,
-                subject = d.subject.trim(),
-                predicate = d.predicate.trim().ifEmpty { "记录" },
-                value = d.value.trim(),
-                qualifierKey = "",
-                basis = basisOf(source, d.sourceText),
-                confidence = d.confidence.coerceIn(0.0, 1.0),
-                source = refOf(source, sourceId),
-                excerpt = d.sourceText,
-                legacyKind = d.kind.name,
-                forceCandidate = d.confidence < activateThreshold || conflictsWith,
-            )
-            when (val r = s.insert(draft, now)) {
-                is InsertResult.Created -> {
-                    inserted++
-                    // 只有 ACTIVE 才取代同槽位旧值；CANDIDATE 只待裁决，不许覆盖现有事实。
-                    if (r.status != MemoryStatus.ACTIVE) {
-                        if (conflictsWith && slotCurrent != null) {
-                            db.writableDatabase.execSQL(
-                                "INSERT OR IGNORE INTO ${T_MEM_RELATION}(from_id,to_id,relation,note,created_at) " +
-                                    "VALUES(?,?,?,?,?)",
-                                arrayOf<Any>(r.id, slotCurrent.id, "CONFLICTS_WITH",
-                                    "自动候选与已确认事实冲突，待用户裁决", now),
-                            )
+        // C2：整批 ingest 一个事务 —— 候选入库与 CONFLICTS_WITH 关系必须原子（要么都在，
+        // 要么都不在），否则会出现"候选在、关系丢"的半完成状态。
+        txDb.beginTransaction()
+        try {
+            loop@ for (d in drafts) {
+                if (d.subject.isBlank() || d.value.isBlank()) continue
+                // 同槽位不同值：低置信度不覆盖高置信度（旧实现的硬规则，门面化后仍须成立）。
+                val slotCurrent = activeOf(d.subject.trim(), d.predicate.trim()).firstOrNull()
+                // C2 冲突策略：自动抽取（INBOX）撞上**用户确认过**的 ACTIVE 事实时不得自动覆盖。
+                // 判定依据是投影 sourceType==USER —— 它来自 confidence_basis，
+                // 用户点「确认」会把 basis 写成 USER_CONFIRMED（见 MemoryStore.confirm），
+                // 所以"INBOX 抽取后经用户确认"的事实同样受保护，不只看最初来源。
+                // INBOX 撞 INBOX 仍按原逻辑自动取代（外部系统信息更新）。
+                val conflictsWith = slotCurrent != null &&
+                    source == SourceType.INBOX &&
+                    slotCurrent.sourceType == SourceType.USER &&
+                    slotCurrent.value.trim() != d.value.trim()
+                if (slotCurrent != null && !conflictsWith && d.confidence >= activateThreshold &&
+                    d.confidence + 0.05 < slotCurrent.confidence
+                ) continue
+                val draft = MemoryDraft(
+                    memoryType = MemoryType.FACT,
+                    subject = d.subject.trim(),
+                    predicate = d.predicate.trim().ifEmpty { "记录" },
+                    value = d.value.trim(),
+                    qualifierKey = "",
+                    basis = basisOf(source, d.sourceText),
+                    confidence = d.confidence.coerceIn(0.0, 1.0),
+                    source = refOf(source, sourceId),
+                    excerpt = d.sourceText,
+                    legacyKind = d.kind.name,
+                    forceCandidate = d.confidence < activateThreshold || conflictsWith,
+                )
+                when (val r = s.insert(draft, now)) {
+                    is InsertResult.Created -> {
+                        inserted++
+                        // 只有 ACTIVE 才取代同槽位旧值；CANDIDATE 只待裁决，不许覆盖现有事实。
+                        if (r.status != MemoryStatus.ACTIVE) {
+                            if (conflictsWith && slotCurrent != null) {
+                                txDb.execSQL(
+                                    "INSERT OR IGNORE INTO ${T_MEM_RELATION}(from_id,to_id,relation,note,created_at) " +
+                                        "VALUES(?,?,?,?,?)",
+                                    arrayOf<Any>(r.id, slotCurrent.id, "CONFLICTS_WITH",
+                                        "自动候选与已确认事实冲突，待用户裁决", now),
+                                )
+                            }
+                            continue@loop
                         }
-                        continue@loop
+                        txDb.execSQL(
+                            "UPDATE ${T_MEM_ITEM} SET status='SUPERSEDED', superseded_by=?, updated_at=?, " +
+                                "valid_until=CASE WHEN valid_from>0 THEN valid_from ELSE ? END " +
+                                "WHERE subject_key=? AND predicate=? AND qualifier_key='' AND status='ACTIVE' AND id<>?",
+                            arrayOf<Any>(r.id, now, now, MemoryText.norm(draft.subject), draft.predicate, r.id),
+                        )
+                        enqueueVector(r.id, now)
                     }
-                    db.writableDatabase.execSQL(
-                        "UPDATE ${T_MEM_ITEM} SET status='SUPERSEDED', superseded_by=?, updated_at=?, " +
-                            "valid_until=CASE WHEN valid_from>0 THEN valid_from ELSE ? END " +
-                            "WHERE subject_key=? AND predicate=? AND qualifier_key='' AND status='ACTIVE' AND id<>?",
-                        arrayOf<Any>(r.id, now, now, MemoryText.norm(draft.subject), draft.predicate, r.id),
-                    )
-                    enqueueVector(r.id, now)
+                    is InsertResult.Reinforced -> Unit
+                    // C2：命中墓碑（拒绝/删除后同源重抽）→ 抑制，不复活、不重复出现
+                    is InsertResult.Suppressed -> Unit
+                    else -> Unit
                 }
-                is InsertResult.Reinforced -> Unit
-                // C2：命中墓碑（拒绝/删除后同源重抽）→ 抑制，不复活、不重复出现
-                is InsertResult.Suppressed -> Unit
-                else -> Unit
             }
+            txDb.setTransactionSuccessful()
+        } finally {
+            txDb.endTransaction()
         }
+        // 索引请求放在提交之后：索引线程不能读到未提交数据
         if (inserted > 0) onIndexRequested?.invoke()
         return inserted
     }
@@ -169,6 +179,40 @@ class MemoryRepo(private val db: Db) {
                         capturedAt = c.getLong(6),
                     ))
                 }
+            }
+        }
+    }
+
+    /**
+     * 一条记忆的「提取依据」说明（UI 证据对话框标题下展示）：
+     * confidence_basis（断言性质：用户确认 / 用户陈述 / 规则抽取 / 模型推断…）
+     * + confidence 数值 + observed_at。只读，不泄露原文。
+     */
+    fun itemBasis(id: Long): String {
+        val db = db.writableDatabase
+        return db.rawQuery(
+            "SELECT confidence_basis, confidence, observed_at, legacy_kind " +
+                "FROM ${T_MEM_ITEM} WHERE id=? LIMIT 1",
+            arrayOf(id.toString()),
+        ).use { c ->
+            if (!c.moveToFirst()) return ""
+            val basis = c.getString(0) ?: ""
+            val conf = c.getDouble(1)
+            val kind = c.getString(3) ?: ""
+            buildString {
+                append("依据：").append(
+                    when (basis) {
+                        "USER_CONFIRMED" -> "用户确认"
+                        "USER_STATED" -> "用户陈述"
+                        "EXTERNAL_VERIFIED" -> "外部系统信息"
+                        "RULE_EXTRACTED" -> "规则抽取"
+                        "REPEATED_OBSERVATION" -> "重复观测"
+                        "MODEL_INFERRED" -> "模型推断"
+                        else -> basis.ifBlank { "未知" }
+                    },
+                )
+                append("｜置信度 ").append(String.format(java.util.Locale.US, "%.2f", conf))
+                if (kind.isNotBlank()) append("｜类型 ").append(kind)
             }
         }
     }
