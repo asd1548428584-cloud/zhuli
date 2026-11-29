@@ -5,6 +5,8 @@ import android.content.pm.PackageManager
 import androidx.core.app.NotificationManagerCompat
 import com.zhuli.core.CapturePrefs
 import com.zhuli.core.InboxDatabase
+import com.zhuli.memory.FtsMode
+import com.zhuli.memory.FtsProbe
 import me.rerere.rikkahub.service.AssistantNotificationListener
 import me.rerere.rikkahub.utils.PermissionChecker
 import java.util.Calendar
@@ -131,7 +133,16 @@ object ZhuliSelfCheckData {
             },
         )
 
-        // ⑥ 怎么纠正
+        // ⑥ 记忆检索能力（A-06）：档位与文案都来自 FtsProbe，不内联第二份。
+        val ftsMode = FtsProbe.cachedMode(context)
+        items += ZhuliSelfCheck.Item(
+            group = ZhuliSelfCheck.G_KNOW,
+            label = "FTS",
+            value = FtsProbe.modeStatusText(context, ftsMode),
+            level = if (ftsMode == FtsMode.TRIGGER) ZhuliSelfCheck.Level.OK else ZhuliSelfCheck.Level.WARN,
+        )
+
+        // ⑦ 怎么纠正
         items += ZhuliSelfCheck.fixHint(snap.muted)
 
         return items

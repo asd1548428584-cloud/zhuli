@@ -28,10 +28,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.zhuli.agent.ZhuliAgentRuntime
 import com.zhuli.memory.Fact
 import com.zhuli.memory.FactHit
+import com.zhuli.memory.FtsMode
+import com.zhuli.memory.FtsProbe
 import com.zhuli.memory.MemoryBackfill
 import com.zhuli.memory.MemoryIndexer
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +62,10 @@ fun ZhuliMemoryScreen() {
     var deleting by remember { mutableStateOf<Fact?>(null) }
     var editValue by remember { mutableStateOf("") }
     var indexMsg by remember { mutableStateOf("") }
+    // A-06：档位与文案都来自 FtsProbe，页面内不内联第二份降级文案。
+    val ftsMode by produceState(initialValue = FtsProbe.cachedMode(context), tick) {
+        value = withContext(Dispatchers.IO) { FtsProbe.cachedMode(context) }
+    }
 
     val indexStatus by produceState(initialValue = MemoryIndexer.status(), tick) {
         value = withContext(Dispatchers.IO) { MemoryIndexer.status() }
@@ -94,6 +101,16 @@ fun ZhuliMemoryScreen() {
             ),
             verticalArrangement = Arrangement.spacedBy(ZhuliStyle.Gap),
         ) {
+            if (ftsMode == FtsMode.NONE) {
+                item {
+                    Text(
+                        text = FtsProbe.degradedBannerText(context),
+                        modifier = Modifier.fillMaxWidth().testTag(FtsProbe.BANNER_TEST_TAG),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
             item {
                 OutlinedTextField(
                     value = query,

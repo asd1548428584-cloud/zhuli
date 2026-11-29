@@ -28,6 +28,26 @@ const val T_MEM_RELATION = "zhuli_memory_relation"
 const val T_MEM_REVISION = "zhuli_memory_revision"
 const val T_MEM_ENTITY = "zhuli_memory_entity"
 
+// FTS（C1-B3）：只操作 zhuli_memory_fts 及其三个触发器，绝不触碰 inbox_fts。
+const val T_MEM_FTS = "zhuli_memory_fts"
+const val T_MEM_FTS_AI = "zhuli_memory_fts_ai"
+const val T_MEM_FTS_AU = "zhuli_memory_fts_au"
+const val T_MEM_FTS_AD = "zhuli_memory_fts_ad"
+
+private const val FTS_DDL =
+    "CREATE VIRTUAL TABLE IF NOT EXISTS $T_MEM_FTS USING fts4(search_text, tokenize=simple)"
+private const val FTS_AI_DDL =
+    "CREATE TRIGGER IF NOT EXISTS $T_MEM_FTS_AI AFTER INSERT ON $T_MEM_ITEM BEGIN " +
+        "INSERT INTO $T_MEM_FTS(rowid, search_text) VALUES(new.id, new.search_text); END"
+private const val FTS_AU_DDL =
+    "CREATE TRIGGER IF NOT EXISTS $T_MEM_FTS_AU AFTER UPDATE OF search_text, status ON $T_MEM_ITEM BEGIN " +
+        "DELETE FROM $T_MEM_FTS WHERE rowid = old.id; " +
+        "INSERT INTO $T_MEM_FTS(rowid, search_text) " +
+        "SELECT new.id, new.search_text WHERE new.status <> 'DELETED'; END"
+private const val FTS_AD_DDL =
+    "CREATE TRIGGER IF NOT EXISTS $T_MEM_FTS_AD AFTER DELETE ON $T_MEM_ITEM BEGIN " +
+        "DELETE FROM $T_MEM_FTS WHERE rowid = old.id; END"
+
 object MemorySchema {
 
     /** 6 张基表（FTS 表不在内，见类注释）。 */
@@ -244,4 +264,76 @@ object MemorySchema {
     /** 已存在的基表数量（0..6）。自检与测试用。 */
     fun existingBaseTableCount(db: SQLiteDatabase): Int =
         BASE_TABLES.count { tableExists(db, it) }
+
+    // ------------------------------------------------------------ FTS（C1-B3）
+    // 顶层函数与成员入口等价，便于调用方按风格选用。
+
+    const val T_MEM_FTS = com.zhuli.memory.T_MEM_FTS
+
+    fun ensureFts(db: SQLiteDatabase, mode: FtsMode) = com.zhuli.memory.ensureFts(db, mode)
+
+    fun rebuildFts(db: SQLiteDatabase) = com.zhuli.memory.rebuildFts(db)
+
+    fun verifyFts(db: SQLiteDatabase): Boolean = com.zhuli.memory.verifyFts(db)
 }
+
+// ---------------------------------------------------------------- FTS（C1-B3）
+
+/**
+ * 按档位把 FTS 对象调整到目标状态：
+ * - [FtsMode.TRIGGER]：建虚拟表 + 三个触发器；
+ * - [FtsMode.APP_SYNC]：只建虚拟表（先摘掉可能残留的三个触发器，应用层自己同步）；
+ * - [FtsMode.NONE]：不建任何 `zhuli_memory_fts%` 对象，只清本模块自己的表和三个触发器。
+ *
+ * 全部使用 IF NOT EXISTS / IF EXISTS，重复执行无副作用；不碰 inbox_fts。
+ */
+fun ensureFts(db: SQLiteDatabase, mode: FtsMode) {
+    when (mode) {
+        FtsMode.TRIGGER -> {
+            db.execSQL(FTS_DDL)
+            db.execSQL(FTS_AI_DDL)
+            db.execSQL(FTS_AU_DDL)
+            db.execSQL(FTS_AD_DDL)
+        }
+        FtsMode.APP_SYNC -> {
+            db.execSQL("DROP TRIGGER IF EXISTS $T_MEM_FTS_AI")
+            db.execSQL("DROP TRIGGER IF EXISTS $T_MEM_FTS_AU")
+            db.execSQL("DROP TRIGGER IF EXISTS $T_MEM_FTS_AD")
+            db.execSQL(FTS_DDL)
+        }
+        FtsMode.NONE -> {
+            db.execSQL("DROP TRIGGER IF EXISTS $T_MEM_FTS_AI")
+            db.execSQL("DROP TRIGGER IF EXISTS $T_MEM_FTS_AU")
+            db.execSQL("DROP TRIGGER IF EXISTS $T_MEM_FTS_AD")
+            db.execSQL("DROP TABLE IF EXISTS $T_MEM_FTS")
+        }
+    }
+}
+
+/** 全量重建：清空后一次性灌入未删除的记忆，行数不一致时抛异常。 */
+fun rebuildFts(db: SQLiteDatabase) {
+    db.execSQL("DELETE FROM $T_MEM_FTS")
+    db.execSQL(
+        "INSERT INTO $T_MEM_FTS(rowid, search_text) " +
+            "SELECT id, search_text FROM $T_MEM_ITEM WHERE status <> 'DELETED'"
+    )
+    val ftsCount = countFts(db, "SELECT COUNT(*) FROM $T_MEM_FTS")
+    val srcCount = countFts(db, "SELECT COUNT(*) FROM $T_MEM_ITEM WHERE status <> 'DELETED'")
+    if (ftsCount != srcCount) {
+        throw IllegalStateException(
+            "zhuli_memory_fts rebuild mismatch: fts=$ftsCount source=$srcCount"
+        )
+    }
+}
+
+/** FTS 表不存在返回 false；存在则比对行数。 */
+fun verifyFts(db: SQLiteDatabase): Boolean {
+    if (!MemorySchema.tableExists(db, T_MEM_FTS)) return false
+    return runCatching {
+        countFts(db, "SELECT COUNT(*) FROM $T_MEM_FTS") ==
+            countFts(db, "SELECT COUNT(*) FROM $T_MEM_ITEM WHERE status <> 'DELETED'")
+    }.getOrDefault(false)
+}
+
+private fun countFts(db: SQLiteDatabase, sql: String): Long =
+    db.rawQuery(sql, null).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }

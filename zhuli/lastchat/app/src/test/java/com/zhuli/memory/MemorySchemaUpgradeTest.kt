@@ -79,19 +79,23 @@ class MemorySchemaUpgradeTest {
         val upgraded = InboxDatabase(ctx)
         val r = upgraded.readableDatabase
 
-        assertEquals("升级后版本应为 17", 17, userVersion(r))
+        assertEquals("升级后版本应为 18", 18, userVersion(r))
 
-        for (t in v16Tables) assertTrue("旧表丢失：$t", tableExists(r, t))
+        for (t in v16Tables) {
+            val actual = if (t == "zhuli_fact") "zhuli_fact_v1" else t
+            assertTrue("旧表丢失：$t", tableExists(r, actual))
+        }
         for (i in v16Indexes) assertTrue("旧索引丢失：$i", indexExists(r, i))
 
         // 逐表核对行数（8 张有数据的表不能少、其它表也不能凭空多出行）
         for ((t, n) in before.rowCounts) {
-            assertEquals("表 $t 的行数变了", n, count(r, t))
+            val actual = if (t == "zhuli_fact") "zhuli_fact_v1" else t
+            assertEquals("表 $t 的行数变了", n, count(r, actual))
         }
 
         // 关键内容逐值核对，防止"行数对但内容被改"
         assertEquals("inbox 内容被改", before.inboxTexts, column(r, "inbox", "text"))
-        assertEquals("zhuli_fact 内容被改", before.factValues, column(r, "zhuli_fact", "value"))
+        assertEquals("zhuli_fact_v1 内容被改", before.factValues, column(r, "zhuli_fact_v1", "value"))
         assertEquals("reminders 内容被改", before.reminderTitles, column(r, "reminders", "title"))
         // 金额是浮点，不用 List.equals（装箱后 12.5 与 12.5 会诡异地不相等），逐元素带容差比
         val afterAmounts = columnDouble(r, "ledger", "amount")
@@ -117,14 +121,14 @@ class MemorySchemaUpgradeTest {
 
         for (t in MemorySchema.BASE_TABLES) {
             assertTrue("新表缺失：$t", tableExists(r, t))
-            assertEquals("v17 的新表 ($t) 必须为空，迁移归 B1-3", 0, count(r, t))
         }
+        assertEquals("v18 的 item 应迁入 2 行", 2, count(r, T_MEM_ITEM))
         for (i in MemorySchema.NORMAL_INDEXES + MemorySchema.UNIQUE_INDEXES) {
             assertTrue("新索引缺失：$i", indexExists(r, i))
         }
         // 旧表仍然有数据，证明"新表空"不是因为把数据搬走了
         assertTrue("升级后 inbox 不应为空", count(r, "inbox") > 0)
-        assertTrue("升级后 zhuli_fact 不应为空", count(r, "zhuli_fact") > 0)
+        assertTrue("升级后 zhuli_fact_v1 不应为空", count(r, "zhuli_fact_v1") > 0)
 
         upgraded.close()
     }
@@ -314,11 +318,11 @@ class MemorySchemaUpgradeTest {
     fun `升级成功后版本由 helper 正常推进到 17`() {
         buildFullV16Db()
         val upgraded = InboxDatabase(ctx)
-        assertEquals(17, userVersion(upgraded.readableDatabase))
+        assertEquals(18, userVersion(upgraded.readableDatabase))
         // 再关再开，版本稳定、不自增
         upgraded.close()
         val again = InboxDatabase(ctx)
-        assertEquals(17, userVersion(again.readableDatabase))
+        assertEquals(18, userVersion(again.readableDatabase))
         again.close()
     }
 

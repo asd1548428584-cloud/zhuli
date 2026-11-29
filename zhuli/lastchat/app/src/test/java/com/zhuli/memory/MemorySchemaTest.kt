@@ -77,7 +77,7 @@ class MemorySchemaTest {
         assertEquals("过渡期 fact 必须是空表", 0, count(r, "zhuli_fact"))
         assertFalse("新装库不得建 zhuli_fact_v1", tableExists(r, "zhuli_fact_v1"))
 
-        assertEquals("新装库版本应为 17", 17, userVersion(r))
+        assertEquals("新装库版本应为 18", 18, userVersion(r))
         // 新装库的核心表也要在（D-7 拆分不能把 B 组表一起弄丢）
         for (t in listOf("zhuli_entity", "zhuli_agent_task", "zhuli_agent_step", "zhuli_fact_vec")) {
             assertTrue("新装库缺核心表：$t", tableExists(r, t))
@@ -136,7 +136,7 @@ class MemorySchemaTest {
         val upgraded = InboxDatabase(ctx)
         val r = upgraded.readableDatabase
 
-        assertEquals("升级后版本应为 17", 17, userVersion(r))
+        assertEquals("升级后版本应为 18", 18, userVersion(r))
         for (t in MemorySchema.BASE_TABLES) {
             assertTrue("升级库缺表：$t", tableExists(r, t))
         }
@@ -154,20 +154,20 @@ class MemorySchemaTest {
         val upgraded = InboxDatabase(ctx)
         val r = upgraded.readableDatabase
 
-        assertTrue("D-7 只禁止新建，不得删老库的 zhuli_fact", tableExists(r, "zhuli_fact"))
+        assertTrue("迁移后旧表改名为 zhuli_fact_v1", tableExists(r, "zhuli_fact_v1"))
         assertEquals("inbox 存量行数变了", 2, count(r, "inbox"))
-        assertEquals("zhuli_fact 存量行数变了", 2, count(r, "zhuli_fact"))
+        assertEquals("zhuli_fact_v1 存量行数变了", 2, count(r, "zhuli_fact_v1"))
         // 内容逐一核对，不能只看行数
         val values = ArrayList<String>()
-        r.rawQuery("SELECT value FROM zhuli_fact ORDER BY id", null).use { c ->
+        r.rawQuery("SELECT value FROM zhuli_fact_v1 ORDER BY id", null).use { c ->
             while (c.moveToNext()) values.add(c.getString(0))
         }
         assertEquals(listOf("旧地址 A", "旧地址 B"), values)
 
-        // 新表必须全空：v17 只代表结构就绪，不代表数据已经迁过来
-        for (t in MemorySchema.BASE_TABLES) {
-            assertEquals("v17 的新表 ($t) 应为空，迁移归 B1-3", 0, count(r, t))
-        }
+        // B1-3：v18 代表数据就绪，旧行已搬进 item/source/evidence。
+        assertEquals("item 应迁入 2 行", 2, count(r, T_MEM_ITEM))
+        assertTrue("source 应迁入", count(r, T_MEM_SOURCE) > 0)
+        assertTrue("evidence 应迁入", count(r, T_MEM_EVIDENCE) > 0)
         upgraded.close()
     }
 
@@ -251,7 +251,7 @@ class MemorySchemaTest {
             val again = InboxDatabase(ctx)
             val r = again.readableDatabase
             assertEquals("第 ${it + 2} 次打开后对象数量变了", baseline, objectCount(r))
-            assertEquals(17, userVersion(r))
+            assertEquals(18, userVersion(r))
             again.close()
         }
         assertTrue("基线对象数应大于 6", baseline > 6)

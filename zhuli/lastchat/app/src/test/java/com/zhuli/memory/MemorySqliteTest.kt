@@ -397,7 +397,7 @@ class MemorySqliteTest {
         for (t in MemorySchema.BASE_TABLES) {
             assertTrue("v17 新表缺失：$t", tableExists(upgraded, t))
         }
-        assertTrue("老库的 zhuli_fact 被误删了", tableExists(upgraded, "zhuli_fact"))
+        assertTrue("老库只改名为 zhuli_fact_v1，不得删数据", tableExists(upgraded, "zhuli_fact_v1"))
         // v15 的存量事实应能在索引器首次运行时补建向量（由 pending 队列承担）
         repo2.enqueueAllActive(now)
         assertTrue(repo2.pendingVectorCount() > 0)

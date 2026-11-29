@@ -17,7 +17,7 @@ import com.zhuli.memory.MemorySchema
  * 第 15 步安全加固时：把本类换成 SQLCipherOpenHelper（构造参数加 passphrase），
  * 其余调用方零改动 —— 这是唯一需要动的落库层。
  */
-class InboxDatabase(context: Context) :
+open class InboxDatabase(context: Context) :
     SQLiteOpenHelper(
         context.applicationContext,
         DB_NAME,
@@ -55,7 +55,7 @@ class InboxDatabase(context: Context) :
          * 一批一版本：如果 B1-1B 与 B1-3 共用 17，`onUpgrade` 无法表达
          * "建表做过、迁移没做"这个中间态 —— 升到 17 后 B1-3 再也触发不了 onUpgrade。
          */
-        private const val DB_VERSION = 17
+        private const val DB_VERSION = 18
 
         const val TABLE = "inbox"
         const val FTS_TABLE = "inbox_fts"
@@ -79,6 +79,11 @@ class InboxDatabase(context: Context) :
         /** T-E1：最近一次迁移失败的原因（null = 没失败过）。UI 拿它给用户一句明确提示。 */
         @Volatile
         var lastMigrationError: String? = null
+            private set
+
+        /** B1-3：最近一次成功迁移的账本报告（失败时为 null）。只含计数，不含用户原文。 */
+        @Volatile
+        var lastMigrationReport: com.zhuli.memory.MemoryMigrator.MigrationReport? = null
             private set
 
         /** 提醒表（第 5 步） */
@@ -332,6 +337,10 @@ class InboxDatabase(context: Context) :
         createV16Tables(db)
         // v17（B1-1B）：6 张记忆表 + 15 个索引，新装库直接带唯一索引（表是空的，不会冲突）。
         MemorySchema.createAll(db, withUnique = true)
+        // B1-3：新装库按设备能力直接建记忆 FTS（NONE 档不建任何对象）。
+        val mode = com.zhuli.memory.FtsProbe.detect(db)
+        com.zhuli.memory.FtsProbe.store(appCtx, mode, db)
+        MemorySchema.ensureFts(db, mode)
     }
 
     /**
@@ -366,6 +375,13 @@ class InboxDatabase(context: Context) :
                 MemorySchema.ensureUniqueIndexes(db)
             } catch (t: Throwable) {
                 Log.w(TAG, "v17 唯一索引自愈失败（可能存在重复值，待迁移处理）", t)
+            }
+            // v18 FTS 自愈：按缓存档位补齐；NONE 档反而要清掉残留的记忆 FTS 对象。
+            try {
+                val mode = com.zhuli.memory.FtsProbe.cachedMode(appCtx, db)
+                MemorySchema.ensureFts(db, mode)
+            } catch (t: Throwable) {
+                Log.w(TAG, "v18 FTS 自愈失败（下次打开重试）", t)
             }
             if (orphanChecked.compareAndSet(false, true)) {
                 val n = purgeOrphanEmbeddings(db)
@@ -716,48 +732,49 @@ class InboxDatabase(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // T-E1 / D9：整个升级过程必须在**一个事务**里。任何一步失败（ALTER 失败、DDL 不支持…）
-        // 就整体回滚，库停在旧版本；宁可这次打不开、也不能留一个"半套字段"的库给后面慢慢崩。
-        //
-        // 2026-11-28 修复：原实现把 beginTransaction 包在 try/catch 里，失败只记日志、
-        // 然后**在没有事务的情况下继续跑 upgradeSteps** —— 一旦中途失败就是"改了一半且无法回滚"，
-        // 比直接失败严重得多。现在开事务失败就抛，升级步骤一律在有事务保护的前提下执行。
-        // 结构：beginTransaction 放在 try 之前，它自己失败时不会进入 finally，因此不会 end 一个没开的事务。
-        backupBeforeMigration(oldVersion)
-        db.beginTransaction()
+        // helper 正常打开时外层已经有 BEGIN EXCLUSIVE；直接调 onUpgrade 的单测没有，
+        // 这里补一层事务，使"备份必须在事务内"的断言对两条路径都成立。
+        val ownsOuterTx = !db.inTransaction()
+        if (ownsOuterTx) db.beginTransaction()
         try {
-            upgradeSteps(db, oldVersion, newVersion)
-            db.setTransactionSuccessful()
-        } catch (t: Throwable) {
-            lastMigrationError = "v$oldVersion→v$newVersion：${t.message ?: t.javaClass.simpleName}"
-            Log.e(TAG, "迁移失败，已回滚（库仍为 v$oldVersion）", t)
-            throw t
-        } finally {
+            // B1-3：备份必须是第一条**数据**语句，MemoryBackup 断言 db.inTransaction()。
+            com.zhuli.memory.MemoryBackup.ensureBefore(db, oldVersion)
+            db.beginTransaction()
             try {
-                db.endTransaction()
+                upgradeSteps(db, oldVersion, newVersion)
+                if (oldVersion < 18 && newVersion >= 18) {
+                    val mode = com.zhuli.memory.FtsProbe.cachedMode(appCtx, db)
+                    val report = com.zhuli.memory.MemoryMigrator.migrate(db, System.currentTimeMillis(), mode)
+                    lastMigrationReport = report
+                    Log.i(
+                        TAG,
+                        "v$oldVersion→v18 迁移完成：inserted=${report.inserted} merged=${report.merged} " +
+                            "legacy=${report.legacyRows} failed=${report.failed} fts=${report.ftsMode} " +
+                            "elapsed=${report.elapsedMs}ms",
+                    )
+                }
+                db.setTransactionSuccessful()
             } catch (t: Throwable) {
-                Log.w(TAG, "endTransaction", t)
+                lastMigrationError = "v$oldVersion→v$newVersion：${t.message ?: t.javaClass.simpleName}"
+                lastMigrationReport = null
+                Log.e(TAG, "迁移失败，已回滚（库仍为 v$oldVersion）", t)
+                throw t
+            } finally {
+                try {
+                    db.endTransaction()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "endTransaction", t)
+                }
             }
-        }
-    }
-
-    /**
-     * 迁移前自动备份（T-E1）。放 `databases/pre_migration/`，只留最近 3 份。
-     * 失败不影响迁移主流程 —— 备份是"多一层保险"，不是前置条件。
-     */
-    private fun backupBeforeMigration(oldVersion: Int) {
-        try {
-            val src = appCtx.getDatabasePath(DB_NAME)
-            if (!src.exists()) return
-            val dir = java.io.File(src.parentFile, "pre_migration").apply { mkdirs() }
-            val ts = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
-                .format(java.util.Date())
-            val dst = java.io.File(dir, "v${oldVersion}_$ts.db")
-            src.inputStream().use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
-            dir.listFiles()?.sortedBy { it.name }?.dropLast(3)?.forEach { it.delete() }
-            Log.i(TAG, "pre-migration backup: ${dst.name} (${dst.length() / 1024}KB)")
-        } catch (t: Throwable) {
-            Log.w(TAG, "pre-migration backup failed (继续迁移)", t)
+            if (ownsOuterTx) db.setTransactionSuccessful()
+        } finally {
+            if (ownsOuterTx) {
+                try {
+                    db.endTransaction()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "endTransaction(outer)", t)
+                }
+            }
         }
     }
 

@@ -1,0 +1,640 @@
+package com.zhuli.memory
+
+import android.content.ContentValues
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+/**
+ * v17 记忆的唯一写入口。旧 `MemoryRepo` 的写方法全部转发到这里。
+ *
+ * 三张表（`zhuli_memory_item` / `zhuli_memory_source` / `zhuli_memory_evidence`）
+ * 只由本类写入；`zhuli_fact` 与 FTS 表的 DDL 一概不碰。
+ * FTS 的写入职责按档位分流：TRIGGER 由触发器自动同步、APP_SYNC 在同一事务内手写、
+ * NONE 一次都不访问 FTS 表。
+ */
+class MemoryStore(private val db: SQLiteDatabase) {
+
+    /**
+     * 档位覆盖。生产路径可由调用方传入与 `FtsProbe.cachedMode` 同源的档位；
+     * 不传时按库内 FTS 对象推断（无表 → NONE，有表无触发器 → APP_SYNC，三者齐全 → TRIGGER），
+     * 这样 MemoryStore 不依赖 Context，也不与 FtsProbe 形成编译环。
+     */
+    private var modeOverride: FtsMode? = null
+
+    constructor(db: SQLiteDatabase, mode: FtsMode) : this(db) {
+        this.modeOverride = mode
+    }
+
+    /** 当前写路径档位，供自检与测试观察。 */
+    val ftsMode: FtsMode
+        get() = modeOverride ?: inferMode()
+
+    private fun inferMode(): FtsMode {
+        val d = db
+        if (!MemorySchema.tableExists(d, T_MEM_FTS)) return FtsMode.NONE
+        val complete = listOf(T_MEM_FTS_AI, T_MEM_FTS_AU, T_MEM_FTS_AD).all { name ->
+            d.rawQuery(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=? LIMIT 1",
+                arrayOf(name),
+            ).use { it.moveToFirst() }
+        }
+        return if (complete) FtsMode.TRIGGER else FtsMode.APP_SYNC
+    }
+
+    /**
+     * 每个写方法一个事务。外层已有事务时 [beginTransaction] 自动变成嵌套事务（savepoint），
+     * 这里的 setTransactionSuccessful 只标记本层，不会替外层提交。
+     */
+    private inline fun <T> write(body: (SQLiteDatabase) -> T): T {
+        val d = db
+        d.beginTransaction()
+        try {
+            val result = body(d)
+            d.setTransactionSuccessful()
+            return result
+        } finally {
+            d.endTransaction()
+        }
+    }
+
+    // ---------------------------------------------------------------- FTS 同步
+
+    /**
+     * APP_SYNC 档在同一事务内同步；[searchText] 为 null 表示只摘除索引。
+     * TRIGGER 档由 `zhuli_memory_fts_ai/au` 自动同步；NONE 档零 FTS 写入。
+     * 全类只有这一处 `DELETE FROM zhuli_memory_fts`，防止绕过档位分支。
+     */
+    private fun syncFts(d: SQLiteDatabase, id: Long, searchText: String?) {
+        if (ftsMode != FtsMode.APP_SYNC) return
+        d.execSQL("DELETE FROM $T_MEM_FTS WHERE rowid = ?", arrayOf<Any>(id))
+        if (searchText != null) {
+            d.execSQL(
+                "INSERT INTO $T_MEM_FTS(rowid, search_text) VALUES(?, ?)",
+                arrayOf<Any>(id, searchText),
+            )
+        }
+    }
+
+    // ---------------------------------------------------------------- 公共写入
+
+    /**
+     * R0 校验 → 去重键 → 已存在则 Duplicate / Reinforced，否则新建 item + source + PRIMARY evidence。
+     * Rejected 零写入；Duplicate 零副作用。
+     */
+    fun insert(draft: MemoryDraft, now: Long): InsertResult = write { d ->
+        MemoryGuard.check(draft)?.let { return@write InsertResult.Rejected(it) }
+
+        val subjectKey = MemoryText.norm(draft.subject)
+        val normValue = MemoryText.norm(draft.value)
+        val bucket = MemoryText.bucketOf(draft.memoryType, draft.eventStart, draft.worldFrom, now)
+        val dedupeKey = MemoryText.dedupeKey(
+            draft.scope.type, draft.scope.id, draft.memoryType, subjectKey,
+            draft.predicate, draft.qualifierKey, normValue, bucket,
+        )
+        val slotHash = MemoryText.slotHash(
+            draft.scope.type, draft.scope.id, draft.memoryType,
+            subjectKey, draft.predicate, draft.qualifierKey,
+        )
+        val content = "${draft.subject}｜${draft.predicate}｜${draft.value}"
+        val searchText = MemoryText.searchText(content)
+        val rawText = draft.excerpt.ifBlank { draft.value }
+        val hash = MemoryText.sha256Hex(MemoryText.norm(rawText))
+        // 有载体用载体标识，无载体用规范化原文哈希（C0.2 §5.2）。
+        val independentKey = if (draft.source.refId.isNotBlank()) {
+            "${draft.source.type}|${draft.source.refTable}|${draft.source.refId}"
+        } else {
+            "${draft.source.type}|-|${hash.take(32)}"
+        }
+        // SECRET 已被 check 挡下，这里只可能是 NORMAL(0) / SENSITIVE(1)。
+        val sensitivity = MemoryGuard.classify(
+            MemoryGuard.joinAll(draft.subject, draft.predicate, draft.value, draft.excerpt)
+        ).coerceAtMost(MemoryGuard.SENSITIVE)
+
+        val existing = d.rawQuery(
+            "SELECT id FROM $T_MEM_ITEM WHERE dedupe_key=? AND status IN ('ACTIVE','CANDIDATE') LIMIT 1",
+            arrayOf(dedupeKey),
+        ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
+
+        if (existing != null) {
+            val sameSource = d.rawQuery(
+                "SELECT 1 FROM $T_MEM_EVIDENCE e JOIN $T_MEM_SOURCE s ON s.id=e.source_id " +
+                    "WHERE e.memory_id=? AND s.independent_key=? LIMIT 1",
+                arrayOf(existing.toString(), independentKey),
+            ).use { it.moveToFirst() }
+            if (sameSource) return@write InsertResult.Duplicate
+
+            val sourceId = insertSource(d, draft.source, draft.excerpt, rawText, now)
+            addEvidence(d, existing, sourceId, EvidenceRole.SUPPORTING, now)
+            refreshReinforced(d, existing, now)
+            return@write InsertResult.Reinforced(existing, independentCount(d, existing))
+        }
+
+        val sourceId = insertSource(d, draft.source, draft.excerpt, rawText, now)
+        val status = if (draft.forceCandidate) MemoryStatus.CANDIDATE else MemoryStatus.ACTIVE
+        val values = itemValues(
+            memoryType = draft.memoryType,
+            subject = draft.subject,
+            subjectKey = subjectKey,
+            predicate = draft.predicate,
+            qualifierKey = draft.qualifierKey,
+            value = draft.value,
+            content = content,
+            normalizedContent = MemoryText.norm(content),
+            dedupeKey = dedupeKey,
+            slotHash = slotHash,
+            searchText = searchText,
+            status = status,
+            cardinality = draft.cardinality ?: Cardinality.SINGLE,
+            confidence = draft.confidence,
+            basis = draft.basis,
+            sourceId = sourceId,
+            scopeType = draft.scope.type,
+            scopeId = draft.scope.id,
+            sensitivity = sensitivity,
+            eventStart = draft.eventStart,
+            eventEnd = draft.eventEnd,
+            validFrom = draft.worldFrom,
+            validUntil = draft.worldUntil,
+            observedAt = now,
+            recordedAt = now,
+            updatedAt = now,
+            timeConfidence = draft.timeConfidence,
+            legacyKind = draft.legacyKind,
+        )
+        val id = d.insertOrThrow(T_MEM_ITEM, null, values)
+        addEvidence(d, id, sourceId, EvidenceRole.PRIMARY, now)
+        syncFts(d, id, searchText)
+        InsertResult.Created(id, status)
+    }
+
+    /** 新值 ACTIVE（USER_CONFIRMED / 1.0）；旧值 SUPERSEDED + CORRECTS（新 → 旧）。 */
+    fun correct(id: Long, newValue: String, now: Long): Long? = write { d ->
+        val old = readItemInternal(d, id) ?: return@write null
+        val normValue = MemoryText.norm(newValue)
+        val bucket = MemoryText.bucketOf(old.memoryType, old.eventStart, old.validFrom, now)
+        val dedupeKey = MemoryText.dedupeKey(
+            old.scopeType, old.scopeId, old.memoryType, old.subjectKey,
+            old.predicate, old.qualifierKey, normValue, bucket,
+        )
+        val occupied = d.rawQuery(
+            "SELECT 1 FROM $T_MEM_ITEM WHERE dedupe_key=? AND status IN ('ACTIVE','CANDIDATE') AND id<>? LIMIT 1",
+            arrayOf(dedupeKey, id.toString()),
+        ).use { it.moveToFirst() }
+        if (occupied) return@write null
+
+        val content = "${old.subject}｜${old.predicate}｜$newValue"
+        val searchText = MemoryText.searchText(content)
+        val ref = SourceRef(SourceTypes.USER_CONFIRMATION)
+        val sourceId = insertSource(d, ref, "", newValue, now)
+        val newId = d.insertOrThrow(
+            T_MEM_ITEM, null,
+            itemValues(
+                memoryType = old.memoryType,
+                subject = old.subject,
+                subjectKey = old.subjectKey,
+                predicate = old.predicate,
+                qualifierKey = old.qualifierKey,
+                value = newValue,
+                content = content,
+                normalizedContent = MemoryText.norm(content),
+                dedupeKey = dedupeKey,
+                slotHash = old.slotHash,
+                searchText = searchText,
+                status = MemoryStatus.ACTIVE,
+                cardinality = old.cardinality,
+                confidence = 1.0,
+                basis = ConfidenceBasis.USER_CONFIRMED,
+                sourceId = sourceId,
+                scopeType = old.scopeType,
+                scopeId = old.scopeId,
+                sensitivity = old.sensitivity,
+                eventStart = old.eventStart,
+                eventEnd = old.eventEnd,
+                validFrom = old.validFrom,
+                validUntil = 0L,
+                observedAt = now,
+                recordedAt = now,
+                updatedAt = now,
+                timeConfidence = old.timeConfidence,
+                legacyKind = old.legacyKind,
+            ),
+        )
+        addEvidence(d, newId, sourceId, EvidenceRole.PRIMARY, now)
+
+        val oldUntil = if (old.validFrom > 0) old.validFrom else old.validUntil
+        d.execSQL(
+            "UPDATE $T_MEM_ITEM SET status='SUPERSEDED', superseded_by=?, updated_at=?, " +
+                "invalidated_at=?, valid_until=? WHERE id=?",
+            arrayOf<Any>(newId, now, now, oldUntil, id),
+        )
+        d.execSQL(
+            "INSERT OR IGNORE INTO $T_MEM_RELATION(from_id,to_id,relation,note,created_at) " +
+                "VALUES(?,?,'CORRECTS','',?)",
+            arrayOf<Any>(newId, id, now),
+        )
+        syncFts(d, id, null)
+        syncFts(d, newId, searchText)
+        newId
+    }
+
+    /** 用户裁决冲突：保留 keepId，dropId 标 SUPERSEDED 并写 SUPERSEDES 关系。 */
+    fun resolveConflict(keepId: Long, dropId: Long, now: Long) = write { d ->
+        val drop = readItemInternal(d, dropId) ?: return@write false
+        d.execSQL(
+            "UPDATE $T_MEM_ITEM SET status='SUPERSEDED', superseded_by=?, updated_at=?, invalidated_at=? WHERE id=?",
+            arrayOf<Any>(keepId, now, now, dropId),
+        )
+        d.execSQL(
+            "INSERT OR IGNORE INTO $T_MEM_RELATION(from_id,to_id,relation,note,created_at) " +
+                "VALUES(?,?,'SUPERSEDES','',?)",
+            arrayOf<Any>(keepId, dropId, now),
+        )
+        syncFts(d, dropId, null)
+        true
+    }
+
+    /** CANDIDATE → ACTIVE，幂等（非候选返回 false）。 */
+    fun confirm(id: Long, now: Long): Boolean = write { d ->
+        val item = readItemInternal(d, id) ?: return@write false
+        val rows = d.update(
+            T_MEM_ITEM,
+            ContentValues().apply {
+                put("status", MemoryStatus.ACTIVE.name)
+                put("last_confirmed_at", now)
+                put("updated_at", now)
+            },
+            "id=? AND status='CANDIDATE'",
+            arrayOf(id.toString()),
+        )
+        if (rows > 0) syncFts(d, id, item.searchText)
+        rows > 0
+    }
+
+    /** 首次软删写 pre_delete_status / deleted_at / invalidated_at；重复调用零写入。 */
+    fun softDelete(id: Long, now: Long): DeleteResult = write { d ->
+        val item = readItemInternal(d, id) ?: return@write DeleteResult.NotFound
+        if (item.status == MemoryStatus.DELETED) {
+            return@write DeleteResult.NotDeleted(MemoryStatus.DELETED)
+        }
+        d.execSQL(
+            "UPDATE $T_MEM_ITEM SET pre_delete_status=?, status='DELETED', deleted_at=?, " +
+                "invalidated_at = CASE WHEN invalidated_at=0 THEN ? ELSE invalidated_at END, " +
+                "updated_at=? WHERE id=?",
+            arrayOf<Any>(item.status.name, now, now, now, id),
+        )
+        syncFts(d, id, null)
+        DeleteResult.Deleted(item.status.name)
+    }
+
+    /** 按 pre_delete_status 恢复；同 dedupe_key 被占 → AlreadyPresent，同槽单值被占 → 降级 CANDIDATE。 */
+    fun restore(id: Long, now: Long): RestoreResult = write { d ->
+        val item = readItemInternal(d, id) ?: return@write RestoreResult.NotFound
+        if (item.status != MemoryStatus.DELETED) {
+            return@write RestoreResult.NotDeleted(item.status)
+        }
+        var target = MemoryStatus.of(item.preDeleteStatus)
+        if (target !in listOf(
+                MemoryStatus.ACTIVE, MemoryStatus.CANDIDATE, MemoryStatus.SUPERSEDED,
+                MemoryStatus.EXPIRED, MemoryStatus.REJECTED,
+            )
+        ) {
+            target = MemoryStatus.CANDIDATE
+        }
+        if (target == MemoryStatus.ACTIVE || target == MemoryStatus.CANDIDATE) {
+            val occupant = d.rawQuery(
+                "SELECT id FROM $T_MEM_ITEM WHERE dedupe_key=? AND status IN ('ACTIVE','CANDIDATE') AND id<>? LIMIT 1",
+                arrayOf(item.dedupeKey, id.toString()),
+            ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+            if (occupant != 0L) return@write RestoreResult.AlreadyPresent(occupant)
+        }
+
+        var conflictId = 0L
+        if (target == MemoryStatus.ACTIVE && item.cardinality == Cardinality.SINGLE) {
+            conflictId = d.rawQuery(
+                "SELECT id FROM $T_MEM_ITEM WHERE slot_hash=? AND value<>? AND status='ACTIVE' AND id<>? LIMIT 1",
+                arrayOf(item.slotHash, item.value, id.toString()),
+            ).use { c -> if (c.moveToFirst()) c.getLong(0) else 0L }
+            if (conflictId != 0L) target = MemoryStatus.CANDIDATE
+        }
+
+        val invalidation = if (target.occupiesDedupe) 0L else item.invalidatedAt
+        d.execSQL(
+            "UPDATE $T_MEM_ITEM SET status=?, deleted_at=0, pre_delete_status='', " +
+                "updated_at=?, invalidated_at=? WHERE id=?",
+            arrayOf<Any>(target.name, now, invalidation, id),
+        )
+        if (conflictId != 0L) {
+            d.execSQL(
+                "INSERT OR IGNORE INTO $T_MEM_RELATION(from_id,to_id,relation,note,created_at) " +
+                    "VALUES(?,?,'CONFLICTS_WITH','',?)",
+                arrayOf<Any>(minOf(id, conflictId), maxOf(id, conflictId), now),
+            )
+        }
+        syncFts(d, id, item.searchText)
+        if (conflictId != 0L) {
+            RestoreResult.Demoted(target, conflictId)
+        } else {
+            RestoreResult.Restored(target)
+        }
+    }
+
+    /** 只改 times_retrieved / last_used_at，不触发 FTS。 */
+    fun touchUsed(ids: List<Long>, now: Long) = write { d ->
+        for (id in ids) {
+            d.execSQL(
+                "UPDATE $T_MEM_ITEM SET times_retrieved = times_retrieved + 1, last_used_at=? WHERE id=?",
+                arrayOf<Any>(now, id),
+            )
+        }
+    }
+
+    // ---------------------------------------------------------------- 查询
+
+    /** 同槽多值的 ACTIVE/CANDIDATE 行；MULTI 槽不报冲突。 */
+    fun conflictItems(limit: Int = 50): List<MemoryItem> {
+        if (limit <= 0) return emptyList()
+        val sql = "SELECT i.* FROM $T_MEM_ITEM i " +
+            "WHERE i.status IN ('ACTIVE','CANDIDATE') AND i.cardinality='SINGLE' " +
+            "AND i.slot_hash IN (SELECT slot_hash FROM $T_MEM_ITEM " +
+            "WHERE status IN ('ACTIVE','CANDIDATE') AND cardinality='SINGLE' " +
+            "GROUP BY slot_hash HAVING COUNT(DISTINCT dedupe_key)>1) " +
+            "ORDER BY i.slot_hash, i.observed_at DESC LIMIT ?"
+        return db.rawQuery(sql, arrayOf(limit.toString())).use { c ->
+            val out = ArrayList<MemoryItem>(limit)
+            while (c.moveToNext()) out += rowToItem(c)
+            out
+        }
+    }
+
+    fun readItem(id: Long): MemoryItem? = readItemInternal(db, id)
+
+    /** UI 列表：ACTIVE 事实，按观测时间倒序。 */
+    fun activeItems(limit: Int = 200): List<MemoryItem> {
+        if (limit <= 0) return emptyList()
+        return db.rawQuery(
+            "SELECT * FROM $T_MEM_ITEM WHERE status='ACTIVE' ORDER BY observed_at DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            val out = ArrayList<MemoryItem>(limit)
+            while (c.moveToNext()) out += rowToItem(c)
+            out
+        }
+    }
+
+    /**
+     * 检索：TRIGGER/APP_SYNC 走 FTS MATCH，NONE 走 LIKE，绝不访问 zhuli_memory_fts。
+     * 四个过滤（状态、时效、敏感级、GLOBAL scope）在所有档位一致。
+     */
+    fun searchItems(
+        query: String,
+        now: Long,
+        limit: Int = 50,
+        mode: FtsMode = FtsMode.NONE,
+    ): List<MemoryItem> {
+        if (limit <= 0) return emptyList()
+        val where = mutableListOf(
+            "i.status IN ('ACTIVE','CANDIDATE')",
+            "i.sensitivity <= ${MemoryGuard.SENSITIVE}",
+            "(${MemoryText.LB_SQL}) <= ?",
+            "((${MemoryText.UB_SQL}) = 0 OR ? < (${MemoryText.UB_SQL}))",
+            "i.scope_type='GLOBAL'",
+        )
+        val args = mutableListOf<String>()
+        repeat(2) { args += now.toString() }
+
+        if (mode == FtsMode.NONE) {
+            where += "i.search_text LIKE ? ESCAPE '\\'"
+            args += "%" + MemoryText.likeEscape(MemoryText.norm(query)) + "%"
+        } else {
+            val expr = MemoryText.queryExpr(query)
+            if (expr.isEmpty()) return emptyList()
+            where += "i.id IN (SELECT rowid FROM $T_MEM_FTS WHERE $T_MEM_FTS MATCH ?)"
+            args += expr
+        }
+        args += limit.toString()
+
+        val sql = "SELECT i.* FROM $T_MEM_ITEM i WHERE ${where.joinToString(" AND ")} " +
+            "ORDER BY i.observed_at DESC LIMIT ?"
+        return db.rawQuery(sql, args.toTypedArray()).use { c ->
+            val out = ArrayList<MemoryItem>(limit)
+            while (c.moveToNext()) out += rowToItem(c)
+            out
+        }
+    }
+
+    fun countActive(): Int = db.rawQuery(
+        "SELECT COUNT(*) FROM $T_MEM_ITEM WHERE status='ACTIVE'", null,
+    ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+    // ---------------------------------------------------------------- 内部工具
+
+    private fun readItemInternal(d: SQLiteDatabase, id: Long): MemoryItem? =
+        d.rawQuery("SELECT * FROM $T_MEM_ITEM WHERE id=?", arrayOf(id.toString())).use { c ->
+            if (c.moveToFirst()) rowToItem(c) else null
+        }
+
+    /** source 的 5 元组唯一键由 [insertSource] 负责幂等；这里只取回 id。 */
+    private fun insertSource(
+        d: SQLiteDatabase,
+        ref: SourceRef,
+        excerpt: String,
+        rawText: String,
+        now: Long,
+    ): Long {
+        val contentHash = MemoryText.sha256Hex(MemoryText.norm(rawText))
+        val independentKey = if (ref.refId.isNotBlank()) {
+            "${ref.type}|${ref.refTable}|${ref.refId}"
+        } else {
+            "${ref.type}|-|${contentHash.take(32)}"
+        }
+        d.insertWithOnConflict(
+            T_MEM_SOURCE, null,
+            ContentValues().apply {
+                put("source_type", ref.type)
+                put("ref_table", ref.refTable)
+                put("ref_id", ref.refId)
+                put("ref_sub_id", ref.refSubId)
+                put("independent_key", independentKey)
+                put("excerpt", MemoryGuard.excerpt(excerpt))
+                put("content_hash", contentHash)
+                put("trust", 1)
+                put("captured_at", now)
+                put("created_at", now)
+                put("purged_at", 0L)
+            },
+            SQLiteDatabase.CONFLICT_IGNORE,
+        )
+        return d.rawQuery(
+            "SELECT id FROM $T_MEM_SOURCE WHERE source_type=? AND ref_table=? AND ref_id=? " +
+                "AND ref_sub_id=? AND content_hash=? LIMIT 1",
+            arrayOf(ref.type, ref.refTable, ref.refId, ref.refSubId, contentHash),
+        ).use { c -> if (c.moveToFirst()) c.getLong(0) else -1L }
+    }
+
+    /** 同 (memory_id, source_id) 幂等：首次插入，重复到达则 seen_count++。 */
+    private fun addEvidence(
+        d: SQLiteDatabase,
+        itemId: Long,
+        sourceId: Long,
+        role: EvidenceRole,
+        now: Long,
+    ) {
+        val inserted = d.insertWithOnConflict(
+            T_MEM_EVIDENCE, null,
+            ContentValues().apply {
+                put("memory_id", itemId)
+                put("source_id", sourceId)
+                put("role", role.name)
+                put("first_seen_at", now)
+                put("last_seen_at", now)
+                put("seen_count", 1)
+            },
+            SQLiteDatabase.CONFLICT_IGNORE,
+        )
+        if (inserted < 0L) {
+            d.execSQL(
+                "UPDATE $T_MEM_EVIDENCE SET seen_count=seen_count+1, last_seen_at=? " +
+                    "WHERE memory_id=? AND source_id=?",
+                arrayOf<Any>(now, itemId, sourceId),
+            )
+        }
+    }
+
+    /** times_reinforced 是派生值：COUNT(DISTINCT independent_key) - 1。 */
+    private fun refreshReinforced(d: SQLiteDatabase, itemId: Long, now: Long) {
+        d.execSQL(
+            "UPDATE $T_MEM_ITEM SET times_reinforced = MAX(0, (" +
+                "SELECT COUNT(DISTINCT s.independent_key) FROM $T_MEM_EVIDENCE e " +
+                "JOIN $T_MEM_SOURCE s ON s.id=e.source_id WHERE e.memory_id=?) - 1), " +
+                "updated_at=? WHERE id=?",
+            arrayOf<Any>(itemId, now, itemId),
+        )
+    }
+
+    private fun independentCount(d: SQLiteDatabase, itemId: Long): Int =
+        d.rawQuery(
+            "SELECT COUNT(DISTINCT s.independent_key) FROM $T_MEM_EVIDENCE e " +
+                "JOIN $T_MEM_SOURCE s ON s.id=e.source_id WHERE e.memory_id=?",
+            arrayOf(itemId.toString()),
+        ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+    /** 40 列全部显式赋值，满足所有 NOT NULL 约束。 */
+    private fun itemValues(
+        memoryType: MemoryType,
+        subject: String,
+        subjectKey: String,
+        predicate: String,
+        qualifierKey: String,
+        value: String,
+        content: String,
+        normalizedContent: String,
+        dedupeKey: String,
+        slotHash: String,
+        searchText: String,
+        status: MemoryStatus,
+        cardinality: Cardinality,
+        confidence: Double,
+        basis: ConfidenceBasis,
+        sourceId: Long,
+        scopeType: ScopeType,
+        scopeId: String,
+        sensitivity: Int,
+        eventStart: Long,
+        eventEnd: Long,
+        validFrom: Long,
+        validUntil: Long,
+        observedAt: Long,
+        recordedAt: Long,
+        updatedAt: Long,
+        timeConfidence: TimeConfidence,
+        legacyKind: String,
+    ): ContentValues = ContentValues().apply {
+        put("memory_type", memoryType.name)
+        put("subject", subject)
+        put("subject_key", subjectKey)
+        put("predicate", predicate)
+        put("qualifier_key", qualifierKey)
+        put("value", value)
+        put("content", content)
+        put("normalized_content", normalizedContent)
+        put("dedupe_key", dedupeKey)
+        put("slot_hash", slotHash)
+        put("search_text", searchText)
+        put("status", status.name)
+        put("cardinality", cardinality.name)
+        put("confidence", confidence)
+        put("confidence_basis", basis.name)
+        put("source_id", sourceId)
+        put("scope_type", scopeType.name)
+        put("scope_id", scopeId)
+        put("sensitivity", sensitivity)
+        put("event_start", eventStart)
+        put("event_end", eventEnd)
+        put("valid_from", validFrom)
+        put("valid_until", validUntil)
+        put("observed_at", observedAt)
+        put("recorded_at", recordedAt)
+        put("updated_at", updatedAt)
+        put("last_confirmed_at", 0L)
+        put("invalidated_at", 0L)
+        put("time_confidence", timeConfidence.name)
+        put("superseded_by", 0L)
+        put("revision", 1)
+        put("extractor", "")
+        put("legacy_kind", legacyKind)
+        put("payload_json", "")
+        put("deleted_at", 0L)
+        put("pre_delete_status", "")
+        put("times_reinforced", 0)
+        put("times_retrieved", 0)
+        put("last_used_at", 0L)
+    }
+
+    private fun rowToItem(c: Cursor): MemoryItem {
+        fun s(name: String): String = c.getString(c.getColumnIndexOrThrow(name))
+        fun l(name: String): Long = c.getLong(c.getColumnIndexOrThrow(name))
+        fun i(name: String): Int = c.getInt(c.getColumnIndexOrThrow(name))
+        fun d(name: String): Double = c.getDouble(c.getColumnIndexOrThrow(name))
+        return MemoryItem(
+            id = l("id"),
+            memoryType = MemoryType.of(s("memory_type")),
+            subject = s("subject"),
+            subjectKey = s("subject_key"),
+            predicate = s("predicate"),
+            qualifierKey = s("qualifier_key"),
+            value = s("value"),
+            content = s("content"),
+            normalizedContent = s("normalized_content"),
+            dedupeKey = s("dedupe_key"),
+            slotHash = s("slot_hash"),
+            searchText = s("search_text"),
+            status = MemoryStatus.of(s("status")),
+            cardinality = Cardinality.of(s("cardinality")),
+            confidence = d("confidence"),
+            confidenceBasis = ConfidenceBasis.of(s("confidence_basis")),
+            sourceId = l("source_id"),
+            scopeType = ScopeType.of(s("scope_type")),
+            scopeId = s("scope_id"),
+            sensitivity = i("sensitivity"),
+            eventStart = l("event_start"),
+            eventEnd = l("event_end"),
+            validFrom = l("valid_from"),
+            validUntil = l("valid_until"),
+            observedAt = l("observed_at"),
+            recordedAt = l("recorded_at"),
+            updatedAt = l("updated_at"),
+            lastConfirmedAt = l("last_confirmed_at"),
+            invalidatedAt = l("invalidated_at"),
+            timeConfidence = TimeConfidence.of(s("time_confidence")),
+            supersededBy = l("superseded_by"),
+            revision = i("revision"),
+            extractor = s("extractor"),
+            legacyKind = s("legacy_kind"),
+            payloadJson = s("payload_json"),
+            deletedAt = l("deleted_at"),
+            preDeleteStatus = s("pre_delete_status"),
+            timesReinforced = i("times_reinforced"),
+            timesRetrieved = i("times_retrieved"),
+            lastUsedAt = l("last_used_at"),
+        )
+    }
+}
