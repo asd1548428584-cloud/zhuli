@@ -273,4 +273,111 @@ class MemoryBackupTest {
                 .use { if (it.moveToFirst()) it.getInt(0) else -1 })
         reopened.close()
     }
+
+    /**
+     * 测试一（WAL 未 checkpoint 时替换失败）：WAL 模式下写入后数据留在 -wal 中
+     * （连接保持打开、未 checkpoint），注入原子替换失败后：
+     * - 原库仍可打开；WAL 文件保留；WAL 里的数据仍在；
+     * - 有效数据库内容（主库 + WAL 共同构成）与失败前一致。
+     * 不能只查主库 SHA —— 主库此刻可能根本不含这条数据。
+     */
+    @Test fun `B17 WAL 未 checkpoint 时替换失败保留有效状态`() {
+        val dbFile = File(dir, "wal_live.db")
+        val raw = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        raw.rawQuery("PRAGMA journal_mode=WAL", null).use { it.moveToFirst() }
+        raw.execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        raw.execSQL("INSERT INTO t(v) VALUES('wal-data')")
+        val walFile = File(dbFile.path + "-wal")
+        assertTrue("WAL 文件应存在且非空（数据未 checkpoint）", walFile.exists() && walFile.length() > 0)
+        // 同一连接能读到已提交数据（物理位置在 WAL 还是主库由 SQLite 决定）
+        assertEquals("已提交数据可读", 1,
+            raw.rawQuery("SELECT COUNT(*) FROM t WHERE v='wal-data'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        val walBefore = walFile.length()
+
+        // 一份真实存在的有效备份（内容不同，确认替换确实没发生）
+        val backup = File(dir, "wal_backup_any.db")
+        SQLiteDatabase.openOrCreateDatabase(backup, null).apply {
+            execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            execSQL("INSERT INTO t(v) VALUES('备份数据')")
+            version = 16
+            close()
+        }
+        MemoryBackup.RestoreFaultInjection.renameFailure = true
+        var thrown: MemoryBackup.BackupFailedException? = null
+        try {
+            MemoryBackup.restore(dbFile.absolutePath, backup.absolutePath)
+        } catch (t: MemoryBackup.BackupFailedException) {
+            thrown = t
+        }
+        MemoryBackup.RestoreFaultInjection.reset()
+        assertTrue("替换失败必须抛异常", thrown != null)
+        assertTrue("${thrown?.message} 应为原子替换失败",
+            thrown!!.message!!.contains("RESTORE_ATOMIC_RENAME_FAILED"))
+
+        // 失败后：原库可打开、WAL 保留、WAL 里的数据仍在
+        assertTrue("WAL 必须保留（不得提前删除）", walFile.exists())
+        assertEquals("WAL 大小不变", walBefore, walFile.length())
+        assertEquals("同一连接仍能读到 WAL 数据", 1,
+            raw.rawQuery("SELECT COUNT(*) FROM t WHERE v='wal-data'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        raw.close()
+        // close 后重开（checkpoint 生效）：有效内容完整
+        val reopened = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        assertEquals("重开后 WAL 数据完整", 1,
+            reopened.rawQuery("SELECT COUNT(*) FROM t WHERE v='wal-data'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertTrue("重开 integrity ok",
+            reopened.rawQuery("PRAGMA integrity_check", null).use {
+                it.moveToFirst() && "ok".equals(it.getString(0), ignoreCase = true) })
+        reopened.close()
+    }
+
+    /**
+     * 测试三（替换成功）：活库目录里存在 sidecar（-wal/-shm 标记文件）时恢复成功 ——
+     * 旧 sidecar 属于被替换掉的旧库，替换后必须清理，重开时不得作用于新库；
+     * 新库完整性 ok、版本与数据符合备份。
+     *
+     * JVM 上对打开的连接 rename 会 AccessDenied（Windows 文件锁），所以先干净关闭；
+     * sidecar 用真实 SQLite 产生的 -wal/-shm 无法在无连接时保留（close 会 checkpoint 并
+     * 删除），这里以标记文件验证"替换成功后 sidecar 清理"这一逻辑本身。
+     */
+    @Test fun `B18 替换成功后旧 sidecar 不作用于新库`() {
+        val dbFile = File(dir, "wal_live2.db")
+        val raw = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        raw.execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        raw.execSQL("INSERT INTO t(v) VALUES('旧库数据')")
+        raw.close()
+
+        // 目录里留下 sidecar 标记文件（模拟活库带 sidecar 的替换场景）
+        File(dbFile.path + "-wal").writeBytes(byteArrayOf(1, 2, 3))
+        File(dbFile.path + "-shm").writeBytes(byteArrayOf(4, 5, 6))
+
+        val backup = File(dir, "wal_backup.db")
+        SQLiteDatabase.openOrCreateDatabase(backup, null).apply {
+            execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            execSQL("INSERT INTO t(v) VALUES('备份数据')")
+            version = 16
+            close()
+        }
+        MemoryBackup.restore(dbFile.absolutePath, backup.absolutePath)
+
+        // 旧 sidecar 必须已被清理（属于旧库，不能带到新库）
+        assertFalse("旧 -wal 应清理", File(dbFile.path + "-wal").exists())
+        assertFalse("旧 -shm 应清理", File(dbFile.path + "-shm").exists())
+        // 新库：数据是备份内容（不是旧库内容），integrity ok
+        val reopened = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        assertEquals("新库数据应为备份内容", 1,
+            reopened.rawQuery("SELECT COUNT(*) FROM t WHERE v='备份数据'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertEquals("旧库数据不得混入", 0,
+            reopened.rawQuery("SELECT COUNT(*) FROM t WHERE v='旧库数据'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertEquals("版本应为备份的 16", 16, reopened.rawQuery("PRAGMA user_version", null)
+            .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertTrue("新库 integrity ok",
+            reopened.rawQuery("PRAGMA integrity_check", null).use {
+                it.moveToFirst() && "ok".equals(it.getString(0), ignoreCase = true) })
+        reopened.close()
+    }
 }

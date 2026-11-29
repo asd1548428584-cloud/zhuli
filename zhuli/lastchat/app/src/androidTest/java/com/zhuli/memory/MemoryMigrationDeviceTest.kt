@@ -333,6 +333,66 @@ class MemoryMigrationDeviceTest {
         backupFile.delete()
     }
 
+    /**
+     * D08：模拟器真实 SQLite —— WAL 模式下写入（数据留在 -wal、未 checkpoint），
+     * 注入原子替换失败后：WAL 保留、WAL 里的数据仍可读、重开完整性 ok。
+     * 不能只查主库 SHA —— 有效状态 = 主库 + WAL 共同构成。
+     */
+    @Test
+    fun D08_walReplaceFailure_keepsValidState() {
+        val dbFile = ctx.getDatabasePath("wal_check.db")
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+        for (s in arrayOf("-wal", "-shm", "-journal")) runCatching { File(dbFile.path + s).delete() }
+
+        val raw = ctx.openOrCreateDatabase(dbFile.absolutePath, Context.MODE_PRIVATE, null)
+        raw.rawQuery("PRAGMA journal_mode=WAL", null).use { it.moveToFirst() }
+        raw.execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        raw.execSQL("INSERT INTO t(v) VALUES('wal-device-data')")
+        val walFile = File(dbFile.path + "-wal")
+        assertTrue("WAL 应存在且非空", walFile.exists() && walFile.length() > 0)
+        val walBefore = walFile.length()
+
+        // 真实备份（内容不同）
+        val backupFile = File(ctx.cacheDir, "d08_backup_${System.nanoTime()}.db")
+        val rawB = ctx.openOrCreateDatabase(backupFile.absolutePath, Context.MODE_PRIVATE, null)
+        rawB.execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        rawB.execSQL("INSERT INTO t(v) VALUES('备份')")
+        rawB.version = 16
+        rawB.close()
+
+        MemoryBackup.RestoreFaultInjection.renameFailure = true
+        var thrown: MemoryBackup.BackupFailedException? = null
+        try {
+            MemoryBackup.restore(dbFile.absolutePath, backupFile.absolutePath)
+        } catch (t: MemoryBackup.BackupFailedException) {
+            thrown = t
+        }
+        MemoryBackup.RestoreFaultInjection.reset()
+        assertNotNull("替换失败必须抛异常", thrown)
+        assertTrue("${thrown?.message} 应为原子替换失败",
+            thrown!!.message!!.contains("RESTORE_ATOMIC_RENAME_FAILED"))
+
+        // 失败后：WAL 保留、数据仍可读（同一连接）
+        assertTrue("WAL 必须保留（不得提前删除）", walFile.exists())
+        assertEquals("WAL 大小不变", walBefore, walFile.length())
+        assertEquals("WAL 数据仍可读", 1,
+            raw.rawQuery("SELECT COUNT(*) FROM t WHERE v='wal-device-data'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        raw.close()
+
+        // 重开：checkpoint 生效，数据完整，integrity ok
+        val reopened = ctx.openOrCreateDatabase(dbFile.absolutePath, Context.MODE_PRIVATE, null)
+        assertEquals("重开后 WAL 数据完整", 1,
+            reopened.rawQuery("SELECT COUNT(*) FROM t WHERE v='wal-device-data'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertTrue("重开 integrity ok",
+            reopened.rawQuery("PRAGMA integrity_check", null).use {
+                it.moveToFirst() && "ok".equals(it.getString(0), ignoreCase = true) })
+        reopened.close()
+        backupFile.delete()
+    }
+
     // ==================== 工具 ====================
 
     private fun count(db: SQLiteDatabase, table: String): Int =
