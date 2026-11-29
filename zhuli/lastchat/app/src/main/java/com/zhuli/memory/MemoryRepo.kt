@@ -103,12 +103,23 @@ class MemoryRepo(private val db: Db) {
                             }
                             continue@loop
                         }
+                        // 先找出将被取代的旧 ACTIVE 行（同槽位、非本行），再 UPDATE ——
+                        // 否则 UPDATE 之后就查不到它们的 id 了，旧向量会留在索引里。
+                        val supersededIds = txDb.rawQuery(
+                            "SELECT id FROM ${T_MEM_ITEM} WHERE subject_key=? AND predicate=? " +
+                                "AND qualifier_key='' AND status='ACTIVE' AND id<>?",
+                            arrayOf(MemoryText.norm(draft.subject), draft.predicate, r.id.toString()),
+                        ).use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
                         txDb.execSQL(
                             "UPDATE ${T_MEM_ITEM} SET status='SUPERSEDED', superseded_by=?, updated_at=?, " +
                                 "valid_until=CASE WHEN valid_from>0 THEN valid_from ELSE ? END " +
                                 "WHERE subject_key=? AND predicate=? AND qualifier_key='' AND status='ACTIVE' AND id<>?",
                             arrayOf<Any>(r.id, now, now, MemoryText.norm(draft.subject), draft.predicate, r.id),
                         )
+                        // C2 定点修复：被取代的旧 ACTIVE 清向量（仍在同一事务内 —— 事务回滚时
+                        // 向量删除一并回滚，不会出现"状态没变但向量没了"的半完成状态）。
+                        // 只动刚被取代的 id，不碰同槽位其它仍 ACTIVE 的记忆。
+                        supersededIds.forEach { dropVector(it) }
                         enqueueVector(r.id, now)
                     }
                     is InsertResult.Reinforced -> Unit
@@ -149,11 +160,18 @@ class MemoryRepo(private val db: Db) {
         "i.status='CANDIDATE' ORDER BY i.recorded_at DESC LIMIT $limit", emptyArray(), limit,
     )
 
-    /** 用户拒绝一条待确认候选 → REJECTED（终局）：不再出现在待确认队列，同源重抽被抑制。 */
+    /**
+     * 用户拒绝一条待确认候选 → REJECTED（终局）：不再出现在待确认队列，同源重抽被抑制。
+     *
+     * **C2 定点修复**：拒绝成功后清理该记忆的向量与重建队列 —— 非 ACTIVE 记忆不得留在
+     * 有效索引里（否则 hybridSearch 仍可能召回一条用户明确拒绝过的事实）。
+     * 清理放在 `store().reject()` **成功之后**：拒绝失败/不存在/状态不符时一个向量都不动。
+     */
     fun rejectFact(id: Long, now: Long): Boolean {
         val f = byId(id) ?: return false
         if (f.status != FactStatus.UNCONFIRMED) return false
         if (!store().reject(id, now)) return false
+        dropVector(id)
         onIndexRequested?.invoke()
         return true
     }

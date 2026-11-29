@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.zhuli.core.InboxDatabase
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -316,6 +317,138 @@ class MemoryCandidateTest {
         val basis = repo.itemBasis(fact.id)
         assertTrue("依据说明应含置信度", basis.contains("置信度"))
         assertTrue("依据说明应标明断言性质", basis.contains("依据"))
+        db.close()
+    }
+
+    // ---------------------------------------------------------------- 向量索引清理
+
+    /** 往真实向量表写一条向量（不经 mock，直接用现有表）。 */
+    private fun putVec(db: InboxDatabase, factId: Long, space: String = "hash-2gram-v1|256") {
+        db.writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO ${InboxDatabase.TABLE_FACT_VEC}(${InboxDatabase.COL_FV_FACT},${InboxDatabase.COL_FV_SPACE}," +
+                "${InboxDatabase.COL_FV_VEC},${InboxDatabase.COL_FV_AT}) VALUES(?,?,?,?)",
+            arrayOf<Any>(factId, space, byteArrayOf(1, 2, 3), 1000L),
+        )
+    }
+
+    private fun vecCount(db: InboxDatabase, factId: Long): Int =
+        db.readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM ${InboxDatabase.TABLE_FACT_VEC} WHERE ${InboxDatabase.COL_FV_FACT}=?",
+            arrayOf(factId.toString()),
+        ).use { if (it.moveToFirst()) it.getInt(0) else -1 }
+
+    private fun queueCount(db: InboxDatabase, factId: Long): Int =
+        db.readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM ${InboxDatabase.TABLE_VEC_QUEUE} WHERE ${InboxDatabase.COL_VQ_FACT}=?",
+            arrayOf(factId.toString()),
+        ).use { if (it.moveToFirst()) it.getInt(0) else -1 }
+
+    @Test fun `拒绝候选后清理该记忆的向量与队列`() {
+        val db = openDb()
+        val repo = repo(db)
+        repo.ingest(listOf(draft("我", "别名", "会被拒绝的别名", 0.5)), SourceType.INBOX, 1, 1000L, activateThreshold = 0.6)
+        val cand = repo.unconfirmed().single()
+        // 人为给候选挂上向量与队列（模拟历史遗留/异常状态）
+        putVec(db, cand.id)
+        db.writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO ${InboxDatabase.TABLE_VEC_QUEUE}(${InboxDatabase.COL_VQ_FACT},${InboxDatabase.COL_VQ_AT}) VALUES(?,?)",
+            arrayOf<Any>(cand.id, 1000L),
+        )
+        assertEquals(1, vecCount(db, cand.id))
+        assertEquals(1, queueCount(db, cand.id))
+
+        assertTrue("拒绝应成功", repo.rejectFact(cand.id, 2000L))
+        assertEquals("拒绝后向量应清理", 0, vecCount(db, cand.id))
+        assertEquals("拒绝后队列应清理", 0, queueCount(db, cand.id))
+        assertEquals("状态仍为 REJECTED", FactStatus.REJECTED, repo.byId(cand.id)!!.status)
+        db.close()
+    }
+
+    @Test fun `拒绝失败不误删其他记忆向量`() {
+        val db = openDb()
+        val repo = repo(db)
+        // 一条 ACTIVE（不可拒绝）与一条候选
+        repo.ingest(listOf(draft("我", "公司", "某公司", 0.95)), SourceType.USER, 0, 1000L)
+        val active = repo.activeOf("我", "公司").single()
+        putVec(db, active.id)
+
+        repo.ingest(listOf(draft("我", "别名", "候选别名", 0.5)), SourceType.INBOX, 1, 1000L, activateThreshold = 0.6)
+        val cand = repo.unconfirmed().single()
+        putVec(db, cand.id)
+
+        // 对 ACTIVE 调 rejectFact：状态不符 → false，且不删任何向量
+        assertFalse("ACTIVE 不可拒绝", repo.rejectFact(active.id, 2000L))
+        assertEquals("ACTIVE 向量不受影响", 1, vecCount(db, active.id))
+        // 不存在的 id：同样不误删
+        assertFalse(repo.rejectFact(999_999L, 2000L))
+        assertEquals("候选向量不受影响", 1, vecCount(db, cand.id))
+        db.close()
+    }
+
+    @Test fun `自动取代旧ACTIVE后清理旧向量且新值入队`() {
+        val db = openDb()
+        val repo = repo(db)
+        // INBOX 旧事实（ACTIVE）+ 向量
+        repo.ingest(listOf(draft("我", "住址", "旧地址 X", 0.9)), SourceType.INBOX, 1, 1000L)
+        val oldId = repo.activeOf("我", "住址").single().id
+        putVec(db, oldId)
+        assertEquals(1, vecCount(db, oldId))
+
+        // INBOX 新值（同槽不同值，非用户确认 → 按原策略自动取代）
+        repo.ingest(listOf(draft("我", "住址", "新地址 Y", 0.9)), SourceType.INBOX, 2, 2000L)
+        val newActive = repo.activeOf("我", "住址").single()
+        assertEquals("新地址 Y", newActive.value)
+        assertEquals("旧行应 SUPERSEDED", FactStatus.SUPERSEDED, repo.byId(oldId)!!.status)
+        assertEquals("旧向量必须清理", 0, vecCount(db, oldId))
+        assertTrue("新 ACTIVE 应进入向量队列", queueCount(db, newActive.id) >= 1)
+        db.close()
+    }
+
+    @Test fun `同槽位其他ACTIVE记忆向量不受取代影响`() {
+        val db = openDb()
+        val repo = repo(db)
+        // 不同 predicate = 不同槽位：两条都 ACTIVE
+        repo.ingest(listOf(draft("我", "住址", "地址甲", 0.9)), SourceType.INBOX, 1, 1000L)
+        repo.ingest(listOf(draft("我", "电话", "13300000000", 0.9)), SourceType.INBOX, 2, 1000L)
+        val addrId = repo.activeOf("我", "住址").single().id
+        val phoneId = repo.activeOf("我", "电话").single().id
+        putVec(db, addrId)
+        putVec(db, phoneId)
+
+        // 取代住址槽位的旧值
+        repo.ingest(listOf(draft("我", "住址", "地址乙", 0.9)), SourceType.INBOX, 3, 2000L)
+        assertEquals("旧住址向量清理", 0, vecCount(db, addrId))
+        assertEquals("另一槽位 ACTIVE 向量不受影响", 1, vecCount(db, phoneId))
+        assertEquals("电话记忆仍 ACTIVE", FactStatus.ACTIVE, repo.byId(phoneId)!!.status)
+        db.close()
+    }
+
+    @Test fun `向量清理后重开数据库结果仍成立`() {
+        val db = openDb()
+        val repo = repo(db)
+        repo.ingest(listOf(draft("我", "别名", "待拒别名", 0.5)), SourceType.INBOX, 1, 1000L, activateThreshold = 0.6)
+        val cand = repo.unconfirmed().single()
+        putVec(db, cand.id)
+        assertTrue(repo.rejectFact(cand.id, 2000L))
+        db.close()
+
+        val db2 = openDb()
+        assertEquals("重开后向量仍为空", 0, vecCount(db2, cand.id))
+        assertEquals("重开后队列仍为空", 0, queueCount(db2, cand.id))
+        assertEquals("重开后状态仍 REJECTED", FactStatus.REJECTED, repo(db2).byId(cand.id)!!.status)
+        db2.close()
+    }
+
+    @Test fun `拒绝不复活旧墓碑且证据完整`() {
+        val db = openDb()
+        val repo = repo(db)
+        repo.ingest(listOf(draft("我", "银行", "某银行", 0.5)), SourceType.INBOX, 5, 1000L, activateThreshold = 0.6)
+        val cand = repo.unconfirmed().single()
+        val evBefore = repo.sourceEvidence(cand.id).size
+        assertTrue(repo.rejectFact(cand.id, 2000L))
+        assertEquals("拒绝不删除证据", evBefore, repo.sourceEvidence(cand.id).size)
+        // 同源重抽仍被墓碑抑制
+        assertEquals(0, repo.ingest(listOf(draft("我", "银行", "某银行", 0.9)), SourceType.INBOX, 5, 3000L))
         db.close()
     }
 }
