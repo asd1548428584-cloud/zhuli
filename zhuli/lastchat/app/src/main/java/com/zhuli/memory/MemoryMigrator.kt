@@ -391,7 +391,18 @@ object MemoryMigrator {
         return report
     }
 
-    /** P1-4：向量与队列都按 idMap 迁移；只有确认孤儿才清理，无法映射的进重建队列。 */
+    private data class VectorRow(
+        val oldId: Long,
+        val newId: Long?,
+        val space: String,
+        val vec: ByteArray?,
+        val at: Long,
+    )
+
+    /**
+     * P1-6：两阶段重映射。第一阶段只读旧表并生成完整决策（含交叉占用/多对一碰撞），
+     * 第二阶段用事务内 TEMP 表整表替换，绝不逐条 UPDATE 主键，避免新旧 ID 交叉时撞唯一约束。
+     */
     private fun migrateVectors(
         db: SQLiteDatabase,
         idMap: Map<Long, Long>,
@@ -401,64 +412,114 @@ object MemoryMigrator {
         if (!MemorySchema.tableExists(db, "zhuli_fact_vec")) {
             return VectorStats(0, 0, 0, 0, 0)
         }
+
+        // ---------- 第一阶段：只读 + 决策，不改原表 ----------
         val rows = db.rawQuery(
             "SELECT fact_id, space, vec, at FROM zhuli_fact_vec ORDER BY at DESC, fact_id", null,
         ).use { c ->
-            val out = ArrayList<Triple<Long, String, Long>>()
-            while (c.moveToNext()) out += Triple(c.getLong(0), c.getString(1) ?: "", c.getLong(3))
-            out
-        }
-        var migrated = 0
-        var merged = 0
-        var unmapped = 0
-        var orphan = 0
-        val claimed = HashSet<Long>()
-        for ((oldId, space, _) in rows) {
-            val newId = idMap[oldId]
-            if (newId == null) {
-                if (oldId !in oldFactIds) {
-                    db.delete("zhuli_fact_vec", "fact_id=?", arrayOf(oldId.toString()))
-                    orphan++
-                } else {
-                    // 旧行存在但没拿到可信新 ID：不当作有效向量，摘掉并排队重建。
-                    db.delete("zhuli_fact_vec", "fact_id=?", arrayOf(oldId.toString()))
-                    unmapped++
-                }
-                remapQueue(db, oldId, null)
-                continue
-            }
-            // zhuli_fact_vec 的主键是 fact_id：同一新 ID 只能留一条，不能把别的 space 串进来。
-            if (!claimed.add(newId)) {
-                db.delete("zhuli_fact_vec", "fact_id=?", arrayOf(oldId.toString()))
-                merged++
-                remapQueue(db, oldId, null)
-                continue
-            }
-            db.execSQL(
-                "UPDATE zhuli_fact_vec SET fact_id=? WHERE fact_id=?",
-                arrayOf<Any>(newId, oldId),
-            )
-            remapQueue(db, oldId, newId)
-            migrated++
-            if (space.isBlank()) merged++   // 空 space 不容忍：排队重建，不虚报有效
-        }
-        val queued = if (unmapped + merged > 0) enqueueActiveRebuild(db, now) else 0
-        return VectorStats(migrated, merged, unmapped, orphan, queued)
-    }
-
-    private fun remapQueue(db: SQLiteDatabase, oldId: Long, newId: Long?) {
-        if (!MemorySchema.tableExists(db, "zhuli_vec_queue")) return
-        if (newId == null) {
-            db.delete("zhuli_vec_queue", "fact_id=?", arrayOf(oldId.toString()))
-        } else if (scalar(db, "SELECT COUNT(*) FROM zhuli_vec_queue WHERE fact_id=?", arrayOf(oldId.toString())) > 0) {
-            if (scalar(db, "SELECT COUNT(*) FROM zhuli_vec_queue WHERE fact_id=?", arrayOf(newId.toString())) > 0) {
-                db.delete("zhuli_vec_queue", "fact_id=?", arrayOf(oldId.toString()))
-            } else {
-                db.execSQL(
-                    "UPDATE zhuli_vec_queue SET fact_id=? WHERE fact_id=?",
-                    arrayOf<Any>(newId, oldId),
+            val out = ArrayList<VectorRow>()
+            while (c.moveToNext()) {
+                val oldId = c.getLong(0)
+                out += VectorRow(
+                    oldId = oldId,
+                    newId = idMap[oldId],
+                    space = c.getString(1) ?: "",
+                    vec = if (c.isNull(2)) null else c.getBlob(2),
+                    at = c.getLong(3),
                 )
             }
+            out
+        }
+
+        var orphan = 0
+        var unmapped = 0
+        val discarded = ArrayList<VectorRow>()
+        val candidates = ArrayList<VectorRow>()
+        for (row in rows) {
+            val target = row.newId
+            if (target == null) {
+                if (row.oldId !in oldFactIds) orphan++ else unmapped++
+                discarded += row
+            } else if (row.space.isBlank() || row.vec == null || row.vec.isEmpty()) {
+                // 没有 space 或没有有效向量内容：不能冒充有效索引。
+                discarded += row
+            } else {
+                candidates += row
+            }
+        }
+
+        // 多个旧 ID 指向同一新 ID：按 space 非空 + 向量存在 + at 新 + oldId 小 排序保留一条。
+        val winners = ArrayList<VectorRow>()
+        val byTarget = LinkedHashMap<Long, MutableList<VectorRow>>()
+        for (row in candidates) byTarget.getOrPut(row.newId!!) { ArrayList() } += row
+        for ((target, group) in byTarget) {
+            val sorted = group.sortedWith(
+                compareByDescending<VectorRow> { it.space.isNotBlank() }
+                    .thenByDescending { it.vec?.isNotEmpty() == true }
+                    .thenByDescending { it.at }
+                    .thenBy { it.oldId },
+            )
+            winners += sorted.first().copy(newId = target)
+            discarded += sorted.drop(1)
+        }
+
+        // ---------- 第二阶段：TEMP 表中转，整表替换 ----------
+        val tmpVec = "zhuli_vec_remap_${System.nanoTime()}"
+        val tmpQueue = "zhuli_vecq_remap_${System.nanoTime()}"
+        db.execSQL("CREATE TEMP TABLE $tmpVec(fact_id INTEGER PRIMARY KEY, space TEXT, vec BLOB, at INTEGER)")
+        try {
+            for (row in winners) {
+                db.execSQL(
+                    "INSERT INTO $tmpVec(fact_id,space,vec,at) VALUES(?,?,?,?)",
+                    arrayOf<Any>(row.newId!!, row.space, row.vec!!, row.at),
+                )
+            }
+            db.execSQL("DELETE FROM zhuli_fact_vec")
+            db.execSQL(
+                "INSERT INTO zhuli_fact_vec(fact_id,space,vec,at) " +
+                    "SELECT fact_id,space,vec,at FROM $tmpVec",
+            )
+
+            // 队列同样两阶段：先把仍可映射的旧队列项搬进 TEMP，再整表替换。
+            db.execSQL(
+                "CREATE TEMP TABLE $tmpQueue(fact_id INTEGER PRIMARY KEY, attempts INTEGER, " +
+                    "last_error TEXT, at INTEGER)",
+            )
+            val queueRows = db.rawQuery(
+                "SELECT fact_id, attempts, last_error, at FROM zhuli_vec_queue ORDER BY attempts, fact_id",
+                null,
+            ).use { c ->
+                val out = ArrayList<VectorRow>()
+                while (c.moveToNext()) {
+                    val oldId = c.getLong(0)
+                    val newId = idMap[oldId]
+                    out += VectorRow(oldId, newId, "", null, c.getLong(3))
+                }
+                out
+            }
+            val queueWinners = LinkedHashMap<Long, Long>()
+            for (row in queueRows) {
+                val target = row.newId ?: continue
+                if (!queueWinners.containsKey(target)) queueWinners[target] = row.oldId
+            }
+            for ((target, sourceId) in queueWinners) {
+                db.execSQL(
+                    "INSERT OR IGNORE INTO $tmpQueue(fact_id,attempts,last_error,at) " +
+                        "SELECT ?, attempts, last_error, at FROM zhuli_vec_queue WHERE fact_id=?",
+                    arrayOf<Any>(target, sourceId),
+                )
+            }
+            db.execSQL("DELETE FROM zhuli_vec_queue")
+            db.execSQL(
+                "INSERT INTO zhuli_vec_queue(fact_id,attempts,last_error,at) " +
+                    "SELECT fact_id,attempts,last_error,at FROM $tmpQueue",
+            )
+
+            val queued = if (discarded.isNotEmpty()) enqueueActiveRebuild(db, now) else 0
+            return VectorStats(winners.size, discarded.size - orphan - unmapped, unmapped, orphan, queued)
+        } finally {
+            db.execSQL("DROP TABLE IF EXISTS $tmpQueue")
+            db.execSQL("DROP TABLE IF EXISTS $tmpVec")
         }
     }
 

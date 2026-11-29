@@ -153,9 +153,15 @@ class MemoryStore(private val db: SQLiteDatabase) {
             MemoryGuard.joinAll(draft.subject, draft.predicate, draft.value, draft.excerpt)
         ).coerceAtMost(MemoryGuard.SENSITIVE)
 
+        // P1-5：运行期按"占用槽位的活状态"去重；迁移期必须按**同一历史状态**去重，
+        // 否则 DELETED 会合并进 ACTIVE，已删除记忆被复活。
+        val (dedupeWhere, dedupeArgs) = if (forcedStatus != null) {
+            "dedupe_key=? AND status=?" to arrayOf(dedupeKey, forcedStatus.name)
+        } else {
+            "dedupe_key=? AND status IN ('ACTIVE','CANDIDATE')" to arrayOf(dedupeKey)
+        }
         val existing = d.rawQuery(
-            "SELECT id FROM $T_MEM_ITEM WHERE dedupe_key=? AND status IN ('ACTIVE','CANDIDATE') LIMIT 1",
-            arrayOf(dedupeKey),
+            "SELECT id FROM $T_MEM_ITEM WHERE $dedupeWhere LIMIT 1", dedupeArgs,
         ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
 
         if (existing != null) {

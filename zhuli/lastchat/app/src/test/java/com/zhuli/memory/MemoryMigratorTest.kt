@@ -328,4 +328,148 @@ class MemoryMigratorTest {
         assertEquals(1, scalar(db, "SELECT COUNT(*) FROM zhuli_fact_vec"))
         db.close()
     }
+
+    // ---------------------------------------------------------------- P1-5 状态隔离去重
+
+    @Test fun `P1_5 ACTIVE 与 DELETED 同内容不互相合并`() {
+        val db = fixture()
+        fact(db, 1, "同内容地址", sid = 1, status = "ACTIVE")
+        fact(db, 2, "同内容地址", sid = 2, status = "DELETED")
+        run(db)
+        val pairs = column(db, "SELECT status FROM $T_MEM_ITEM ORDER BY id")
+        assertEquals(listOf("ACTIVE", "DELETED"), pairs)
+        db.close()
+    }
+
+    @Test fun `P1_5 交换迁移顺序仍保留删除状态`() {
+        val db = fixture()
+        fact(db, 1, "同内容地址", sid = 1, status = "DELETED")
+        fact(db, 2, "同内容地址", sid = 2, status = "ACTIVE")
+        run(db)
+        val pairs = column(db, "SELECT status FROM $T_MEM_ITEM ORDER BY id")
+        assertEquals(listOf("DELETED", "ACTIVE"), pairs)
+        db.close()
+    }
+
+    @Test fun `P1_5 ACTIVE 与 SUPERSEDED 同内容不互相合并`() {
+        val db = fixture()
+        fact(db, 1, "同内容地址", sid = 1, status = "ACTIVE")
+        fact(db, 2, "同内容地址", sid = 2, status = "SUPERSEDED")
+        run(db)
+        assertEquals(listOf("ACTIVE", "SUPERSEDED"), column(db, "SELECT status FROM $T_MEM_ITEM ORDER BY id"))
+        db.close()
+    }
+
+    @Test fun `P1_5 同状态 ACTIVE 仍能正确合并`() {
+        val db = fixture()
+        fact(db, 1, "同内容地址", sid = 1, status = "ACTIVE")
+        fact(db, 2, "同内容地址", sid = 2, status = "ACTIVE")
+        val r = run(db)
+        assertEquals(1, r.inserted)
+        assertEquals(1, r.merged)
+        assertEquals(1, scalar(db, "SELECT COUNT(*) FROM $T_MEM_ITEM"))
+        db.close()
+    }
+
+    @Test fun `P1_5 混合状态非连续 ID 的 idMap 与 superseded_by 正确`() {
+        val db = fixture()
+        fact(db, 10, "新地址", sid = 1, status = "ACTIVE")
+        fact(db, 20, "新地址", sid = 2, status = "DELETED")
+        fact(db, 30, "老地址", sid = 1, status = "SUPERSEDED", supersededBy = 10)
+        run(db)
+        val newId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE value='新地址' AND status='ACTIVE'")
+        val deletedId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE value='新地址' AND status='DELETED'")
+        assertNotEquals(newId, deletedId)
+        val oldId = scalar(db, "SELECT id FROM $T_MEM_ITEM WHERE value='老地址'")
+        assertEquals(newId, scalar(db, "SELECT superseded_by FROM $T_MEM_ITEM WHERE id=$oldId"))
+        db.close()
+    }
+
+    // ---------------------------------------------------------------- P1-6 两阶段向量重映射
+
+    @Test fun `P1_6 新旧 ID 完全相同时向量保持正确`() {
+        val db = fixture()
+        fact(db, 1, "地址一")
+        vector(db, 1, "hash-2gram-v1")
+        val r = run(db)
+        assertEquals(1, r.vectorMigrated)
+        assertEquals(1, scalar(db, "SELECT fact_id FROM zhuli_fact_vec"))
+        db.close()
+    }
+
+    @Test fun `P1_6 新旧 ID 不同时向量改挂新 ID`() {
+        val db = fixture()
+        fact(db, 77, "地址七十七")
+        vector(db, 77, "hash-2gram-v1")
+        run(db)
+        val newId = scalar(db, "SELECT id FROM $T_MEM_ITEM")
+        assertNotEquals(77, newId)
+        assertEquals(newId, scalar(db, "SELECT fact_id FROM zhuli_fact_vec"))
+        db.close()
+    }
+
+    @Test fun `P1_6 新旧 ID 交叉占用时两阶段重映射不撞主键`() {
+        val db = fixture()
+        // 让新 item 从 2 开始，于是旧 1→新 2（旧向量 2 的原主键），旧 2→新 3。
+        db.execSQL("INSERT INTO sqlite_sequence(name,seq) VALUES('zhuli_memory_item',1)")
+        fact(db, 1, "地址一")
+        fact(db, 2, "地址二")
+        vector(db, 1, "hash-2gram-v1")
+        vector(db, 2, "semantic-v2")
+        val r = run(db)
+        assertEquals(2, r.vectorMigrated)
+        val pairs = db.rawQuery("SELECT fact_id || '=' || space FROM zhuli_fact_vec ORDER BY fact_id", null).use { c ->
+            val out = ArrayList<String>()
+            while (c.moveToNext()) out += c.getString(0)
+            out
+        }
+        assertEquals("2=hash-2gram-v1", pairs[0])
+        assertEquals("3=semantic-v2", pairs[1])
+        db.close()
+    }
+
+    @Test fun `P1_6 多条旧记录合并到同一新 ID 时不产生碰撞`() {
+        val db = fixture()
+        fact(db, 1, "重复地址", sid = 1)
+        fact(db, 2, "重复地址", sid = 1)
+        vector(db, 1, "hash-2gram-v1")
+        vector(db, 2, "hash-2gram-v1")
+        val r = run(db)
+        val newId = scalar(db, "SELECT id FROM $T_MEM_ITEM")
+        assertEquals(1, scalar(db, "SELECT COUNT(*) FROM zhuli_fact_vec"))
+        assertEquals(newId, scalar(db, "SELECT fact_id FROM zhuli_fact_vec"))
+        assertTrue(r.vectorMerged > 0 && r.rebuildQueued > 0)
+        db.close()
+    }
+
+    @Test fun `P1_6 冲突导致插入失败时整体回滚`() {
+        val db = fixture()
+        fact(db, 1, "地址一")
+        vector(db, 1, "hash-2gram-v1")
+        db.execSQL(
+            "CREATE TRIGGER fail_vec BEFORE INSERT ON zhuli_fact_vec " +
+                "BEGIN SELECT RAISE(ABORT, 'forced vector failure'); END",
+        )
+        var thrown: Throwable? = null
+        try { run(db) } catch (t: Throwable) { thrown = t }
+        assertTrue("向量落库失败必须抛出", thrown != null)
+        assertTrue("回滚后旧表必须还在", MemorySchema.tableExists(db, "zhuli_fact"))
+        assertFalse("回滚后不得留下改名表", MemorySchema.tableExists(db, "zhuli_fact_v1"))
+        assertEquals(0, scalar(db, "SELECT COUNT(*) FROM $T_MEM_ITEM"))
+        db.close()
+    }
+
+    @Test fun `P1_6 重建队列最终指向新记忆 ID`() {
+        val db = fixture()
+        // 旧行 1 内容为空会跳过，其向量无法可靠映射；旧行 2 正常迁入。
+        fact(db, 1, "")
+        fact(db, 2, "有效地址")
+        vector(db, 1, "hash-2gram-v1")
+        val r = run(db)
+        val newId = scalar(db, "SELECT id FROM $T_MEM_ITEM")
+        assertEquals(newId, scalar(db, "SELECT fact_id FROM zhuli_vec_queue"))
+        assertEquals(0, scalar(db, "SELECT COUNT(*) FROM zhuli_fact_vec"))
+        assertTrue(r.unmappedVectors > 0 && r.rebuildQueued > 0)
+        db.close()
+    }
 }
