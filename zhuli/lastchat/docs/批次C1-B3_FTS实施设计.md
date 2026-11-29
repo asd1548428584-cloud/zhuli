@@ -49,22 +49,60 @@ SELECT ... WHERE tmp_fts_probe MATCH '杭州'                -- 查不回 → NO
 
 **清理必须放 `finally`**：探测失败会留下临时对象，下次进 `onCreate` 会撞名。
 
-### 2.3 缓存与六道门
+### 2.3 缓存与失效条件（第二轮修订：G3 与 G4 的组合）
 
-缓存写到 `SharedPreferences`（key: `memory.fts.mode`），**任一道不满足就重探**：
+缓存写到 `SharedPreferences`：`memory.fts.mode`、`memory.fts.failCount`、`memory.fts.stamp`（探测时刻）、
+`memory.fts.dbv`（探测时的 `DB_VERSION`）、`memory.fts.sqlv`（探测时的 `sqlite_version()`）、
+`memory.fts.vc`（探测时的 `versionCode`）。
 
-| 门 | 失效条件 | 为什么 |
-|---|---|---|
-| G1 | `DB_VERSION` 变了 | 结构变了，上次结论不作数 |
-| G2 | `sqlite_version()` 变了 | ROM 升级会换 SQLite |
-| G3 | 上次探测结果为 `NONE` 或 `APP_SYNC` | 不信任降级结论，下次再试一次（可能 ROM 修了） |
-| G4 | 连续失败 ≥ 3 次 | 连续失败才认命，避免每次启动都探测（每次探测要建/删 4 个对象） |
-| G5 | 缓存超过 7 天 | 兜底 |
-| G6 | App `versionCode` 变了 | 发版可能带新逻辑 |
+**第一版的问题**：G3 写"上次是 `NONE`/`APP_SYNC` 就重探"，G4 写"连续失败 ≥3 次才认命"。
+两条并列时，读者会问：到底是每次启动都探，还是 3 次后不探？**上一版没有回答，等于没定。**
 
-**为什么 G3 要"再试"**：`NONE` 可能是当次磁盘临时满或库被锁，不是能力缺失。但也不能每次都试 —— 所以用 G4 计数兜底。
+### 2.3.1 明确的判定流程（先看这张，再看表）
+
+```
+读取缓存 → 没有缓存？            → 探测
+        → G1/G2/G5/G6 任一失效？ → 探测（并重置 failCount = 0）
+        → mode == TRIGGER？      → 直接用，不探测
+        → mode == APP_SYNC/NONE 且 failCount < 3 → 探测（试探性）
+        → mode == APP_SYNC/NONE 且 failCount >= 3 → 直接用缓存，不探测
+```
+
+**关键点**：`TRIGGER` 档**永不主动重探**（它已经是最优，重探没有收益，只浪费）；
+只有降级档才"试探 3 次"，3 次都失败就认命，之后只能靠 G1/G2/G5/G6 翻案。
+
+### 2.3.2 六道门的准确定义
+
+| 门 | 失效条件 | 触发后 | 为什么 |
+|---|---|---|---|
+| **G1** | `DB_VERSION` ≠ 缓存里的 `dbv` | 重探 + `failCount=0` | 结构变了，上次结论不作数 |
+| **G2** | `sqlite_version()` ≠ 缓存里的 `sqlv` | 重探 + `failCount=0` | ROM 升级会换 SQLite |
+| **G3** | `mode ∈ {APP_SYNC, NONE}` 且 `failCount < 3` | 重探（**试探性**，失败则 `failCount++`） | 降级可能是临时的（磁盘满/库被锁），给 3 次机会 |
+| **G4** | `mode ∈ {APP_SYNC, NONE}` 且 `failCount >= 3` | **不重探**，直接用缓存 | 连续 3 次都降级，认命，别每次启动都建删临时对象 |
+| **G5** | 距 `stamp` > 7 天 | 重探 + `failCount=0` | 兜底：万一是 ROM 静默升级 |
+| **G6** | `versionCode` ≠ 缓存里的 `vc` | 重探 + `failCount=0` | 发版可能带新逻辑 |
+
+**G3 与 G4 是同一个条件的两个分支**（`failCount < 3` vs `>= 3`），不是两道独立的门。
+上一版把它们并列成"任一道失效就重探"，逻辑上会让 G4 永远被 G3 抢先命中 —— 这就是问题所在。
+
+### 2.3.3 三档在缓存上的行为差异
+
+| 档 | 首次 | 后续启动 | `failCount` 变化 | 何时能翻案 |
+|---|---|---|---|---|
+| `TRIGGER` | 探测得到 | **不探测**，直接读缓存 | 保持不变（0） | G1 / G2 / G5 / G6 |
+| `APP_SYNC` | 探测得到 | `failCount < 3` 时重探 | 每次重探仍是降级则 +1 | 重探成功 → 升 `TRIGGER`；3 次后同 `NONE` |
+| `NONE` | 探测得到 | `failCount < 3` 时重探 | 同上 | 同上 |
+
+**探测失败的定义**：`detect()` 抛异常，或返回的档位比缓存更低。
+返回更高档（`NONE → APP_SYNC`）时 `failCount` 归零 —— 说明环境修好了，重新开始计数。
+
+### 2.3.4 可观测性
+
+每次探测（不论成败）记一条 `Log.i`：`fts detect -> <mode> (failCount=<n>, sqlv=<v>)`。
+**不记任何用户内容。** 这样真机排查时，日志里能直接看出"探了几次、每次什么结论"。
 
 ---
+
 
 ## 3. 表与触发器（照 C0.2 §2.6，逐字实现）
 
