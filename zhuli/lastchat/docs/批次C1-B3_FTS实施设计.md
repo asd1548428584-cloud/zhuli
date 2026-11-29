@@ -243,14 +243,31 @@ FTS 只提供 `match` 信号（是否命中），分值与 B1-1B 前一致。
 
 | # | 落地点 | 具体组件 | 是否需要改 | 显示内容 |
 |---|---|---|---|---|
-| 1 | 记忆页顶部横幅 | `bridge/ZhuliMemoryPage.kt`（已有文件） | **需要修改**：在列表顶部渲染横幅，仅在 `ftsMode == NONE` 时出现 | 默认文案"当前为简化检索（关键词精确匹配）"，最终措辞由 P-02 决定 |
-| 2 | 自检面板状态项 | `bridge/ZhuliSelfCheckData.kt`（已有文件） | **需要修改**：在 `collect()` 里增加一条 `ZhuliSelfCheck.Item`（记忆组，label=`FTS`，按档位给 OK/WARN） | `TRIGGER`=正常 / `APP_SYNC`=应用同步 / `NONE`=不可用，走 LIKE |
+| 1 | 记忆页顶部横幅 | `bridge/ZhuliMemoryPage.kt`（已有文件） | **需要修改**：在列表顶部渲染横幅，仅在 `ftsMode == NONE` 时出现；以 `Modifier.testTag(FtsProbe.BANNER_TEST_TAG)` 标记，文案只取 `FtsProbe.degradedBannerText(context)` | 默认文案"当前为简化检索（关键词精确匹配）"，最终措辞由 P-02 决定；**UI 内不得内联第二份文案** |
+| 2 | 自检面板状态项 | `bridge/ZhuliSelfCheckData.kt`（已有文件） | **需要修改**：在 `collect()` 里增加一条 `ZhuliSelfCheck.Item`（记忆组，label=`FTS`，按档位给 OK/WARN），状态文本只取 `FtsProbe.modeStatusText(context, mode)` | `TRIGGER`=正常 / `APP_SYNC`=应用同步 / `NONE`=不可用，走 LIKE；**不得另写文案** |
 | 3 | 自检页/自检屏渲染 | `ZhuliSelfCheckPage.kt` / `ZhuliSelfCheckScreen.kt` | **不改**：它们按 `List<Item>` 泛型渲染，新增一条数据即可显示 | — |
-| 4 | 档位来源 | `memory/FtsProbe.kt`（A-01 已列新增） | 不新增文件；提供 `cachedMode(context)` 与提示文案纯函数供 1/2 共用 | 与迁移报告 `ftsMode` 同源，禁止 UI 自行猜 |
+| 4 | 档位与文案来源 | `memory/FtsProbe.kt`（A-01 已列新增） | 不新增文件；提供 `cachedMode(context)`、`degradedBannerText(context)`、`modeStatusText(context, mode)` 与 `BANNER_TEST_TAG`，供 1/2/测试共用 | 与迁移报告 `ftsMode` 同源，禁止 UI 自行猜；P-02 定稿只改这里的文案常量 |
 
 **回答 P0-1 的四个问题**：① 提示在**记忆页顶部横幅**（不是新建页面）；② **需要**改 `ZhuliMemoryPage.kt`（仅为此横幅；E-15 显示来源不需要改它）；③ **需要**改 `ZhuliSelfCheckData.kt`，不需要改 `ZhuliSelfCheckPage/Screen`；④ **需要**扩展 A-01 生产白名单，从 10 改为 **12**（4 新增 + 8 修改），这 2 个都是**已有文件、不是新增文件**。
 
-**测试与验收**：新增的两个 UI 改动点纳入测试范围——`FtsProbe` 的提示文案纯函数由 `MemoryFtsModeTest`（D-13）断言；自检项由修改 `SelfCheckTest.kt` 断言；E-01 回归覆盖记忆页可读。不新增测试编号，98 条总数不变（自动 93 / 真机 5）。
+**测试与验收（第九轮定点补充：UI 可见性闭环）**：
+
+- **不能冒充 UI 测试的证据**：`ZhuliMemoryPage` 横幅与自检状态是 Compose 渲染结果。`app/src/test` 没有
+  `androidx.ui.test.junit4`，`SelfCheckTest` 只验数据项、D-13 / `MemoryFtsModeTest` 只验文案纯函数，
+  三者都**不能证明横幅真的显示**。不得再用"纯函数通过"代替 A-06 验收。
+- **真正的显示断言并入现有 E-01，不新增编号**：`app/src/androidTest` 已具备 `androidx.ui.test.junit4`、
+  Espresso、Compose BOM 与 `ui-test-manifest`；用 `createComposeRule()` 直接渲染
+  `ZhuliMemoryScreen()` / `ZhuliSelfCheckPage()`，通过写入 `memory.fts.*` 缓存键固定档位
+  （`failCount>=3` + 新鲜 `stamp` + 匹配的 `dbv/sqlv/vc`，不 mock `detect()`），断言：
+  ① `NONE` → 带 `FtsProbe.BANNER_TEST_TAG` 的横幅 `assertIsDisplayed()` 且文本等于
+  `FtsProbe.degradedBannerText(context)`；② `TRIGGER` → 该 tag `assertDoesNotExist()`；
+  ③ `APP_SYNC` → 无 NONE 专属横幅，自检页显示 `FtsProbe.modeStatusText(context, APP_SYNC)`。
+  三档断言与"记忆列表可读 + E-15 来源正确"同属 **E-01**（层从 `Robo` 改为 **Instrumented 自动**）。
+- **分类口径**：测试总数仍 **98**（A14+B36+C17+D19+E12）；自动化总数仍 **93**，
+  但细分为 **纯 JVM/Robolectric 92 + 设备 instrumented 自动 1（E-01）**，真机人工仍 **5**。
+- **P-02 文案唯一来源**：`degradedBannerText/modeStatusText` 是 `FtsProbe` 的纯函数；
+  UI 只调用、不内联，测试用同一函数取期望值，P-02 定稿只改函数内常量。
+- **真机人工**：D-14 的 D2 在设备上目视核对"档位 ↔ 横幅 ↔ 自检状态"，见 §10。
 
 ---
 
@@ -275,7 +292,7 @@ Robolectric 用自己打包的 SQLite，与目标 ROM 的 `libsqlite.so` **不�
 | # | 项 | 判定 |
 |---|---|---|
 | D1 | `fts4` 模块存在 | `SELECT 1 FROM pragma_compile_options WHERE compile_options LIKE '%FTS4%'` |
-| D2 | `detect()` 返回的档位 | 记录实际值（努比亚 Z70 Ultra 预期 `NONE` 或 `APP_SYNC`） |
+| D2 | `detect()` 返回的档位 + UI 一致性目视 | 记录实际值（努比亚 Z70 Ultra 预期 `NONE` 或 `APP_SYNC`）；同时肉眼核对记忆页横幅有无、自检状态文字与档位一致（`NONE` 必须有横幅，`TRIGGER`/`APP_SYNC` 不得有 NONE 横幅） |
 | D3 | 触发器能否建 | 建 3 个触发器后 `sqlite_master` 有 3 行 |
 | D4 | 插入后 FTS 是否多一行 | `TRIGGER` 档必须同步 |
 | D5 | 中文检索命中 | 造一条"杭州西湖"，搜"西湖"必须命中 |
