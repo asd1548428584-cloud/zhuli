@@ -241,6 +241,8 @@ class MemoryMigrationDeviceTest {
         assertNotNull("故障冒泡", openError)
         openHelper?.close()
         MemoryMigrator.MigrationFaultInjection.reset()
+        // 故障注入尝试可能留下 -journal；清理后 restore 才能走到替换路径
+        for (s in arrayOf("-journal", "-wal", "-shm")) runCatching { File(ctx.getDatabasePath("zhuli_inbox.db").path + s).delete() }
 
         val backup = MemoryBackup.snapshotPath(16)
         assertTrue("真实文件系统上备份应存在", File(backup).isFile)
@@ -307,6 +309,8 @@ class MemoryMigrationDeviceTest {
         rawB.close()
 
         val livePath = ctx.getDatabasePath("zhuli_inbox.db").absolutePath
+        // 清理 buildSampleAtProductionPath 可能留下的 sidecar（测试 setup）
+        for (s in arrayOf("-journal", "-wal", "-shm")) runCatching { File(livePath + s).delete() }
         val liveBefore = MemoryBackup.fileSha256(livePath)
         MemoryBackup.RestoreFaultInjection.renameFailure = true
         var thrown: MemoryBackup.BackupFailedException? = null
@@ -335,11 +339,11 @@ class MemoryMigrationDeviceTest {
 
     /**
      * D08：模拟器真实 SQLite —— WAL 模式下写入（数据留在 -wal、未 checkpoint），
-     * 注入原子替换失败后：WAL 保留、WAL 里的数据仍可读、重开完整性 ok。
-     * 不能只查主库 SHA —— 有效状态 = 主库 + WAL 共同构成。
+     * restore 必须**拒绝执行**（SIDECAR_PRESENT_UNSAFE）：WAL 保留、数据仍可读、
+     * 重开完整性 ok。不能只查主库 SHA —— 有效状态 = 主库 + WAL 共同构成。
      */
     @Test
-    fun D08_walReplaceFailure_keepsValidState() {
+    fun D08_walPresent_restoreRejected() {
         val dbFile = ctx.getDatabasePath("wal_check.db")
         dbFile.parentFile?.mkdirs()
         if (dbFile.exists()) dbFile.delete()
@@ -353,7 +357,6 @@ class MemoryMigrationDeviceTest {
         assertTrue("WAL 应存在且非空", walFile.exists() && walFile.length() > 0)
         val walBefore = walFile.length()
 
-        // 真实备份（内容不同）
         val backupFile = File(ctx.cacheDir, "d08_backup_${System.nanoTime()}.db")
         val rawB = ctx.openOrCreateDatabase(backupFile.absolutePath, Context.MODE_PRIVATE, null)
         rawB.execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
@@ -361,29 +364,27 @@ class MemoryMigrationDeviceTest {
         rawB.version = 16
         rawB.close()
 
-        MemoryBackup.RestoreFaultInjection.renameFailure = true
         var thrown: MemoryBackup.BackupFailedException? = null
         try {
             MemoryBackup.restore(dbFile.absolutePath, backupFile.absolutePath)
         } catch (t: MemoryBackup.BackupFailedException) {
             thrown = t
         }
-        MemoryBackup.RestoreFaultInjection.reset()
-        assertNotNull("替换失败必须抛异常", thrown)
-        assertTrue("${thrown?.message} 应为原子替换失败",
-            thrown!!.message!!.contains("RESTORE_ATOMIC_RENAME_FAILED"))
+        assertNotNull("WAL 存在必须拒绝恢复", thrown)
+        assertTrue("${thrown?.message} 应为 SIDECAR_PRESENT_UNSAFE",
+            thrown!!.message!!.contains("SIDECAR_PRESENT_UNSAFE"))
 
-        // 失败后：WAL 保留、数据仍可读（同一连接）
-        assertTrue("WAL 必须保留（不得提前删除）", walFile.exists())
+        // 拒绝后：WAL 保留、数据仍可读（同一连接）
+        assertTrue("WAL 必须保留（不得删除）", walFile.exists())
         assertEquals("WAL 大小不变", walBefore, walFile.length())
         assertEquals("WAL 数据仍可读", 1,
             raw.rawQuery("SELECT COUNT(*) FROM t WHERE v='wal-device-data'", null)
                 .use { if (it.moveToFirst()) it.getInt(0) else -1 })
         raw.close()
 
-        // 重开：checkpoint 生效，数据完整，integrity ok
+        // 拒绝后重开：数据完整、integrity ok
         val reopened = ctx.openOrCreateDatabase(dbFile.absolutePath, Context.MODE_PRIVATE, null)
-        assertEquals("重开后 WAL 数据完整", 1,
+        assertEquals("重开后数据完整", 1,
             reopened.rawQuery("SELECT COUNT(*) FROM t WHERE v='wal-device-data'", null)
                 .use { if (it.moveToFirst()) it.getInt(0) else -1 })
         assertTrue("重开 integrity ok",

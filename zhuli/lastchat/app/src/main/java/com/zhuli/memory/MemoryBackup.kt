@@ -205,13 +205,15 @@ object MemoryBackup {
      * 持有文件句柄；活库被占用时替换必然失败或留下不一致状态 —— 这是调用契约，不是可选优化）。
      *
      * 流程：备份 → 同目录临时文件 → 校验（integrity_check / user_version / SHA-256 保真）
-     * → `Files.move(ATOMIC_MOVE)` 原子替换 → **成功后**才清理旧 sidecar。
+     * → **前置安全检查**（正式库旁不得存在任何 sidecar；活库只读打开 + integrity_check）
+     * → `Files.move(ATOMIC_MOVE)` 原子替换。
      *
-     * **C1-B4 定点修复（sidecar）**：sidecar 清理**必须在原子替换之后** —— 替换前删除
-     * 会让失败路径丢掉原库的 -wal（WAL 里可能有已提交未 checkpoint 的数据）与 -journal
-     * （崩溃恢复所需），主库 SHA-256 不变不能证明有效状态完整。失败时原库 + 原 sidecar
-     * 原样保留；成功时旧 sidecar 属于被替换掉的旧库，必须清掉，否则重开时旧 WAL 会
-     * 被应用到新库。
+     * **C1-B4 定点修复（sidecar 存在即拒绝）**：任何存在的 -journal/-wal/-shm 都无法证明
+     * 安全（-wal 可能有已提交未 checkpoint 的数据、-journal 可能有崩溃恢复信息），
+     * 因此一律**拒绝恢复**而非删除或带着替换 —— 拒绝时正式库与全部 sidecar 一个字节不动。
+     * 不再有"替换成功后清理 sidecar"：该窗口内进程崩溃会让旧 WAL/journal 应用到新库，
+     * 且 delete() 返回 false 会静默残留。sidecar 被证明不存在后才替换，成功后无需任何清理。
+     * 调用契约（连接已关闭）由只读打开 + integrity_check 实测验证，不靠注释假定。
      *
      * **C1-B4 定点修复**：删除"rename 失败退化为直接复制覆盖"的降级路径 —— 复制中断会
      * 破坏原有有效数据库，违反"恢复失败不能破坏活库"。`Files.move(ATOMIC_MOVE)` 在同一
@@ -275,9 +277,39 @@ object MemoryBackup {
                 throw BackupFailedException("RESTORE_SHA_MISMATCH")
             }
 
-            // 3) 原子替换（**唯一**替换路径）。注意：此时**不动**原库任何 sidecar ——
-            //    失败路径必须原样保留原库 + 原有 -journal/-wal/-shm（WAL 里可能有
-            //    已提交未 checkpoint 的数据，主库 SHA 不变不能证明有效状态完整）。
+            // 3) 前置安全检查（**替换前**）：
+            //    a) 正式库旁不得存在任何 sidecar —— -wal 可能含已提交未 checkpoint 的数据、
+            //       -journal 可能含崩溃恢复信息、-shm 是 WAL 索引。存在任何一个都无法证明
+            //       安全（删除会丢数据，带着替换则旧日志会在重启时应用到新库）。
+            //       直接拒绝恢复：正式库与全部 sidecar 一个字节不动。
+            for (suffix in arrayOf("-journal", "-wal", "-shm")) {
+                if (File(dbPath + suffix).exists()) {
+                    throw BackupFailedException("SIDECAR_PRESENT_UNSAFE", suffix)
+                }
+            }
+            //    b) 调用契约验证（不靠注释假定"连接已关闭"）：以只读方式打开正式库并
+            //       integrity_check —— 被占用/忙/损坏时打不开或校验失败即拒绝。
+            if (db.exists()) {
+                try {
+                    val live = SQLiteDatabase.openDatabase(dbPath, null, SQLiteDatabase.OPEN_READONLY)
+                    try {
+                        val ok = live.rawQuery("PRAGMA integrity_check", null).use { c ->
+                            c.moveToFirst() && "ok".equals(c.getString(0), ignoreCase = true)
+                        }
+                        if (!ok) throw BackupFailedException("LIVE_DB_INTEGRITY_FAILED")
+                    } finally {
+                        live.close()
+                    }
+                } catch (t: BackupFailedException) {
+                    throw t
+                } catch (t: Throwable) {
+                    // 被其他连接占用 / 任何打开失败都归一为"活库不可用，拒绝恢复"
+                    throw BackupFailedException("LIVE_DB_UNSAFE", t.javaClass.simpleName)
+                }
+            }
+
+            // 4) 原子替换（**唯一**替换路径；sidecar 已证明不存在，成功后无需清理——
+            //    也就消除了"替换成功与清理之间"的崩溃窗口）。
             if (RestoreFaultInjection.renameFailure) {
                 // 仅测试置位：模拟 rename 失败（不能靠删原库来伪造失败——那本身就破坏前提）
                 throw BackupFailedException("RESTORE_ATOMIC_RENAME_FAILED", "injected")
@@ -293,16 +325,8 @@ object MemoryBackup {
                     java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                 )
             } catch (t: Throwable) {
-                // 原子替换失败：原库 + 原 sidecar 原样保留，不退化为覆盖式写回。
+                // 原子替换失败：原库原样保留，不退化为覆盖式写回。
                 throw BackupFailedException("RESTORE_ATOMIC_RENAME_FAILED", t.javaClass.simpleName)
-            }
-
-            // 4) 替换**成功**后：清理旧库的 sidecar，防止旧 WAL/journal 被应用到新库
-            //    （rename 只换了主文件，旧 -wal/-shm/-journal 属于被替换掉的旧库）。
-            //    清理失败必须明示 —— 主库已就位但 sidecar 残留会让重开时数据错乱。
-            for (suffix in arrayOf("-journal", "-wal", "-shm")) {
-                runCatching { File(dbPath + suffix).delete() }
-                    .getOrElse { throw BackupFailedException("SIDECAR_CLEANUP_AFTER_REPLACE_FAILED") }
             }
         } finally {
             // rename 成功时 tmp 已不存在（被改名）；失败时删掉半成品，绝不误删原库。
