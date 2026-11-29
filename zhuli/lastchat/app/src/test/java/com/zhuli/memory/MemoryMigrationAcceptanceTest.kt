@@ -44,6 +44,20 @@ class MemoryMigrationAcceptanceTest {
 
     private lateinit var ctx: Context
     private val dbName = "zhuli_inbox.db"
+    private val helpers = mutableListOf<InboxDatabase>()
+
+    /** 打开库并登记 helper（tearDown 统一 close —— 连接生命周期必须归还计数）。 */
+    private fun openDb(): SQLiteDatabase {
+        val helper = InboxDatabase(ctx)
+        helpers += helper
+        return helper.readableDatabase
+    }
+
+    private fun openDbHelper(): InboxDatabase {
+        val helper = InboxDatabase(ctx)
+        helpers += helper
+        return helper
+    }
 
     @Before fun setUp() {
         ctx = ApplicationProvider.getApplicationContext()
@@ -53,6 +67,9 @@ class MemoryMigrationAcceptanceTest {
 
     @After fun tearDown() {
         MemoryMigrator.MigrationFaultInjection.reset()
+        helpers.forEach { runCatching { it.close() } }
+        helpers.clear()
+        DatabaseMaintenance.resetForTest()
         ctx.deleteDatabase(dbName)
     }
 
@@ -147,8 +164,7 @@ class MemoryMigrationAcceptanceTest {
     @Test
     fun `A01 完整十类样本升级后账本闭合且旧表改名`() {
         val before = buildV16Sample()
-        val helper = InboxDatabase(ctx)
-        val db = helper.readableDatabase
+        val db = openDb()
         val report = InboxDatabase.lastMigrationReport
 
         assertEquals("升级后版本应为 18", 18, userVersion(db))
@@ -180,7 +196,7 @@ class MemoryMigrationAcceptanceTest {
     @Test
     fun `A02 升级后 6 张新表与索引齐全`() {
         buildV16Sample()
-        val db = InboxDatabase(ctx).readableDatabase
+        val db = openDb()
         assertEquals("6 张基表", 6, MemorySchema.existingBaseTableCount(db))
         for (idx in MemorySchema.NORMAL_INDEXES) assertTrue("索引缺失：$idx", MemorySchema.indexExists(db, idx))
         for (idx in MemorySchema.UNIQUE_INDEXES) assertTrue("唯一索引缺失：$idx", MemorySchema.indexExists(db, idx))
@@ -192,7 +208,7 @@ class MemoryMigrationAcceptanceTest {
     @Test
     fun `A03 状态逐一保留且删除记录不复活`() {
         buildV16Sample()
-        val db = InboxDatabase(ctx).readableDatabase
+        val db = openDb()
         val statuses = column(db, "${T_MEM_ITEM}", "status")
         assertEquals(15, statuses.size)
         // ACTIVE=8（1,11,20,30,40,41,42,54）；CANDIDATE=1（2）；DELETED=2（3,21 同内容不同状态不合并）；
@@ -214,7 +230,7 @@ class MemoryMigrationAcceptanceTest {
     @Test
     fun `A04 superseded_by 替代链映射到新 ID`() {
         buildV16Sample()
-        val db = InboxDatabase(ctx).readableDatabase
+        val db = openDb()
         // 旧链：老小区 3 号楼（旧 id 10）→ 新小区 5 号楼（旧 id 11）
         val newOld = db.rawQuery(
             "SELECT id FROM $T_MEM_ITEM WHERE value='老小区 3 号楼'", null,
@@ -232,7 +248,7 @@ class MemoryMigrationAcceptanceTest {
     @Test
     fun `A05 向量按 idMap 改挂且 space 不混用`() {
         val before = buildV16Sample()
-        val db = InboxDatabase(ctx).readableDatabase
+        val db = openDb()
         val spaces = mutableMapOf<Long, String>()
         db.rawQuery("SELECT fact_id, space FROM zhuli_fact_vec ORDER BY fact_id", null).use { c ->
             while (c.moveToNext()) spaces[c.getLong(0)] = c.getString(1)
@@ -256,7 +272,7 @@ class MemoryMigrationAcceptanceTest {
     @Test
     fun `A06 向量重建队列改挂且不静默丢失`() {
         val before = buildV16Sample()
-        val db = InboxDatabase(ctx).readableDatabase
+        val db = openDb()
         val queueIds = columnLong(db, "zhuli_vec_queue", "fact_id", orderBy = "fact_id").sorted()
         assertEquals("队列行数不变", before.queueIds.size, queueIds.size)
         val idOfValue = { value: String ->
@@ -273,8 +289,7 @@ class MemoryMigrationAcceptanceTest {
     @Test
     fun `A07 被跳过与拒绝的数据可解释去向`() {
         buildV16Sample()
-        val helper = InboxDatabase(ctx)
-        val db = helper.readableDatabase   // 先开库触发迁移，再读账本
+        val db = openDb()   // 先开库触发迁移，再读账本
         val report = InboxDatabase.lastMigrationReport!!
         assertEquals("zhuli_fact_v1 应含全部 20 条（含跳过/拒绝）", 20, count(db, "zhuli_fact_v1"))
         // 敏感与超长原文留在旧表，不进新记忆
@@ -300,7 +315,7 @@ class MemoryMigrationAcceptanceTest {
     fun `A08 同一库连续打开三次不重复迁移不重复插入`() {
         buildV16Sample()
         repeat(3) {
-            val db = InboxDatabase(ctx).readableDatabase
+            val db = openDb()
             assertEquals("第 $it 次打开：item 应恒为 15", 15, count(db, T_MEM_ITEM))
             assertEquals("第 $it 次打开：source 不应重复累积",
                 scalar(db, "SELECT COUNT(*) FROM $T_MEM_SOURCE"),
@@ -319,7 +334,7 @@ class MemoryMigrationAcceptanceTest {
     @Test
     fun `A09 升级后增删改查全链路可用`() {
         buildV16Sample()
-        val db = InboxDatabase(ctx).readableDatabase
+        val db = openDb()
         val store = MemoryStore(db)
 
         val activeBefore = store.countActive()
@@ -362,7 +377,7 @@ class MemoryMigrationAcceptanceTest {
     @Test
     fun `A10 迁移后旧数据参与新业务（按时间与状态查询）`() {
         buildV16Sample()
-        val db = InboxDatabase(ctx).readableDatabase
+        val db = openDb()
         val store = MemoryStore(db)
         // 按时间范围查历史（observed_at 保留原值）
         val history = db.rawQuery(
@@ -399,7 +414,7 @@ class MemoryMigrationAcceptanceTest {
         var openError: Throwable? = null
         var openHelper: InboxDatabase? = null
         try {
-            openHelper = InboxDatabase(ctx)
+            openHelper = openDbHelper()
             openHelper.readableDatabase
         } catch (t: Throwable) {
             openError = t
@@ -418,12 +433,11 @@ class MemoryMigrationAcceptanceTest {
 
         // 重试：解除注入后重新打开，迁移完整成功
         MemoryMigrator.MigrationFaultInjection.reset()
-        val helper = InboxDatabase(ctx)
-        helper.readableDatabase   // 触发 onUpgrade（构造本身不开库）
+        openDb()   // 触发 onUpgrade（构造本身不开库）
         val report = InboxDatabase.lastMigrationReport
         assertTrue("重试应成功", report != null)
         assertEquals("failed=0", 0, report!!.failed)
-        assertEquals(15, count(helper.readableDatabase, T_MEM_ITEM))
+        assertEquals(15, count(openDb(), T_MEM_ITEM))
     }
 
     // ==================== 工具 ====================

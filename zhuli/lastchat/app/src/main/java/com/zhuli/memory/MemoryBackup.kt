@@ -219,8 +219,18 @@ object MemoryBackup {
      * 破坏原有有效数据库，违反"恢复失败不能破坏活库"。`Files.move(ATOMIC_MOVE)` 在同一
      * 文件系统内是原子的（rename(2) 语义），失败（EACCES/EBUSY/跨设备等）时原库一个字节
      * 不动：抛 [BackupFailedException] 并清理临时文件，**绝不**退化为覆盖式写回。
+     *
+     * **C1-B4 定点修复（连接互斥）**：原子替换前必须先经 [DatabaseMaintenance.acquireMaintenance]
+     * 取得独占维护权 —— 置维护标志（阻断新连接创建）并等待已有连接全部关闭。只读打开 +
+     * integrity_check **不能**证明其他连接已关闭：Linux/Android 允许路径被原子替换时其他
+     * 连接仍持有旧 inode，旧连接继续写旧文件、新连接打开新文件，连接分裂即数据丢失。
+     * 超时仍有连接 → 拒绝恢复（MAINTENANCE_BUSY），不得硬替换。
      */
-    fun restore(dbPath: String, backupPath: String) {
+    fun restore(dbPath: String, backupPath: String, waitMs: Long = 30_000L) {
+        if (!DatabaseMaintenance.acquireMaintenance(waitMs)) {
+            throw BackupFailedException("MAINTENANCE_BUSY")
+        }
+        try {
         val db = File(dbPath)
         val backup = File(backupPath)
         if (!backup.isFile) throw BackupFailedException("BACKUP_MISSING")
@@ -331,6 +341,10 @@ object MemoryBackup {
         } finally {
             // rename 成功时 tmp 已不存在（被改名）；失败时删掉半成品，绝不误删原库。
             runCatching { if (tmp.exists()) tmp.delete() }
+        }
+        } finally {
+            // 释放独占维护权（恢复结束，无论成败）
+            DatabaseMaintenance.releaseMaintenance()
         }
     }
 

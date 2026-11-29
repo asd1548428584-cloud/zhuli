@@ -32,6 +32,7 @@ class MemoryMigrationDeviceTest {
 
     private lateinit var ctx: Context
     private val created = mutableListOf<File>()
+    private val devHelpers = mutableListOf<InboxDatabase>()
 
     @Before
     fun setUp() {
@@ -50,8 +51,20 @@ class MemoryMigrationDeviceTest {
             File(ctx.getDatabasePath("zhuli_inbox.db").parentFile,
                 "pre_migration").deleteRecursively()
         }
+        devHelpers.forEach { runCatching { it.close() } }
+        devHelpers.clear()
+        DatabaseMaintenance.resetForTest()
         created.clear()
     }
+
+    /** 打开库并登记 helper（tearDown 统一 close —— 连接生命周期必须归还计数）。 */
+    private fun openDevHelper(): InboxDatabase {
+        val helper = InboxDatabase(ctx)
+        devHelpers += helper
+        return helper
+    }
+
+    private fun openDevDb(): SQLiteDatabase = openDevHelper().readableDatabase
 
     // ==================== 样本（十类数据，与 Robolectric 版同源） ====================
 
@@ -135,8 +148,7 @@ class MemoryMigrationDeviceTest {
     @Test
     fun D01_realSqlite_v16tov18_ledgerClosed() {
         buildSampleAtProductionPath()
-        val helper = InboxDatabase(ctx)
-        val db = helper.readableDatabase
+        val db = openDevDb()
         val report = InboxDatabase.lastMigrationReport
 
         assertEquals(18, userVersion(db))
@@ -156,7 +168,7 @@ class MemoryMigrationDeviceTest {
     fun D02_reopenIdempotent() {
         buildSampleAtProductionPath()
         repeat(3) {
-            val db = InboxDatabase(ctx).readableDatabase
+            val db = openDevDb()
             assertEquals("第 $it 次打开：item 恒为 8", 8, count(db, T_MEM_ITEM))
             assertEquals("证据恒为 8", 8, count(db, T_MEM_EVIDENCE))
             assertEquals("队列恒为 2", 2, count(db, "zhuli_vec_queue"))
@@ -169,7 +181,7 @@ class MemoryMigrationDeviceTest {
     @Test
     fun D03_statusPreserved_vectorsRemapped() {
         buildSampleAtProductionPath()
-        val db = InboxDatabase(ctx).readableDatabase
+        val db = openDevDb()
         // 直接按状态数行
         assertEquals("CANDIDATE=1", 1, countWhere(db, "status='CANDIDATE'"))
         assertEquals("DELETED=2（3 与 21）", 2, countWhere(db, "status='DELETED'"))
@@ -202,7 +214,7 @@ class MemoryMigrationDeviceTest {
         var openError: Throwable? = null
         var openHelper: InboxDatabase? = null
         try {
-            openHelper = InboxDatabase(ctx)
+            openHelper = openDevHelper()
             openHelper.readableDatabase
         } catch (t: Throwable) {
             openError = t
@@ -218,7 +230,7 @@ class MemoryMigrationDeviceTest {
         assertEquals("向量完好", 2, count(raw, "zhuli_fact_vec"))
         raw.close()
 
-        val helper = InboxDatabase(ctx)
+        val helper = openDevHelper()
         helper.readableDatabase   // 先开库触发迁移，再读账本
         assertEquals("重试 failed=0", 0, InboxDatabase.lastMigrationReport!!.failed)
         assertEquals(8, count(helper.readableDatabase, T_MEM_ITEM))
@@ -233,7 +245,7 @@ class MemoryMigrationDeviceTest {
         var openError: Throwable? = null
         var openHelper: InboxDatabase? = null
         try {
-            openHelper = InboxDatabase(ctx)
+            openHelper = openDevHelper()
             openHelper.readableDatabase
         } catch (t: Throwable) {
             openError = t
@@ -254,7 +266,7 @@ class MemoryMigrationDeviceTest {
         assertEquals("恢复后事实完好", 9, count(raw, "zhuli_fact"))
         raw.close()
 
-        val helper = InboxDatabase(ctx)
+        val helper = openDevHelper()
         helper.readableDatabase   // 先开库触发迁移，再读账本
         assertEquals("重新升级 failed=0", 0, InboxDatabase.lastMigrationReport!!.failed)
         val hits = MemoryStore(helper.readableDatabase).searchItems("文三", 2_000_000L)  // bigram 两字词
@@ -266,7 +278,7 @@ class MemoryMigrationDeviceTest {
     @Test
     fun D06_businessReadWrite_coexist() {
         buildSampleAtProductionPath()
-        val db = InboxDatabase(ctx).readableDatabase
+        val db = openDevDb()
         val store = MemoryStore(db)
         val before = store.countActive()
         val r = store.insert(

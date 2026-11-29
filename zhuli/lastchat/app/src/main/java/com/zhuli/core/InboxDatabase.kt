@@ -6,6 +6,7 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.zhuli.core.ZhuliLog as Log
+import com.zhuli.memory.DatabaseMaintenance
 import com.zhuli.memory.MemorySchema
 
 /**
@@ -27,6 +28,39 @@ open class InboxDatabase(context: Context) :
 
     /** 迁移前备份要用（SQLiteOpenHelper 不替我们保存原始 context） */
     private val appCtx: Context = context.applicationContext
+
+    /**
+     * 数据库维护互斥（[DatabaseMaintenance]）：本 helper 打开的连接注册进连接计数，
+     * close() 时注销 —— 生产代码所有读写连接都从这里进出（MemoryStore/MemoryMigrator
+     * 只接收已打开的 db，不自建连接），因此 restore 的独占维护权检查覆盖全部真实连接。
+     */
+    @Volatile
+    private var maintenanceAcquired = false
+
+    private fun maintenanceAcquireIfNeeded() {
+        if (!maintenanceAcquired) {
+            DatabaseMaintenance.acquireConnection("InboxDatabase")
+            maintenanceAcquired = true
+        }
+    }
+
+    override fun getReadableDatabase(): SQLiteDatabase {
+        maintenanceAcquireIfNeeded()
+        return super.getReadableDatabase()
+    }
+
+    override fun getWritableDatabase(): SQLiteDatabase {
+        maintenanceAcquireIfNeeded()
+        return super.getWritableDatabase()
+    }
+
+    override fun close() {
+        if (maintenanceAcquired) {
+            DatabaseMaintenance.releaseConnection()
+            maintenanceAcquired = false
+        }
+        super.close()
+    }
 
     companion object {
         private const val TAG = "zhuli.inbox"

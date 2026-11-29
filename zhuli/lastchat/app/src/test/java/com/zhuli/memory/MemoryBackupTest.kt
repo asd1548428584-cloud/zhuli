@@ -23,14 +23,29 @@ class MemoryBackupTest {
 
     private lateinit var ctx: Context
     private lateinit var dir: File
+    private val helpers = mutableListOf<InboxDatabase>()
 
     @Before fun setUp() {
         ctx = ApplicationProvider.getApplicationContext()
+        DatabaseMaintenance.resetForTest()
         dir = File(ctx.cacheDir, "backup_test_${System.nanoTime()}")
         dir.mkdirs()
+        // 连接互斥测试用真实库名，清理上次残留
+        ctx.getDatabasePath("zhuli_inbox.db").delete()
     }
 
-    @After fun tearDown() { dir.deleteRecursively() }
+    @After fun tearDown() {
+        helpers.forEach { runCatching { it.close() } }
+        helpers.clear()
+        DatabaseMaintenance.resetForTest()
+        dir.deleteRecursively()
+    }
+
+    private fun openTrackedHelper(): InboxDatabase {
+        val helper = InboxDatabase(ctx)
+        helpers += helper
+        return helper
+    }
 
     private fun open(name: String): SQLiteDatabase {
         val f = File(dir, name)
@@ -145,7 +160,7 @@ class MemoryBackupTest {
         restored.close()
 
         // 4) 恢复后重新升级成功，记忆可查询
-        val helper = InboxDatabase(ctx)
+        val helper = openTrackedHelper()
         helper.readableDatabase   // 先开库触发迁移，再读账本
         val report = InboxDatabase.lastMigrationReport
         assertNotNull("重新升级应成功", report)
@@ -408,5 +423,135 @@ class MemoryBackupTest {
             reopened.rawQuery("PRAGMA integrity_check", null).use {
                 it.moveToFirst() && "ok".equals(it.getString(0), ignoreCase = true) })
         reopened.close()
+    }
+
+    // ---------------------------------------------------------------- B1-4 连接互斥
+
+    /**
+     * B20：真实读连接打开（经 InboxDatabase helper 注册）时恢复必须拒绝（等待超时
+     * MAINTENANCE_BUSY），不得替换；helper close 后恢复成功。只读打开成功 + integrity_check
+     * 通过**不能**证明连接已关闭 —— 这里用真实 SQLite 连接验证互斥。
+     */
+    @Test fun `B20 读连接打开时恢复拒绝 关闭后成功`() {
+        val dbFile = ctx.getDatabasePath("zhuli_inbox.db")
+        dbFile.parentFile?.mkdirs()
+        // 播种 v16 样本（避免依赖残留库状态触发 onUpgrade 缺表路径）
+        val raw0 = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        for (sql in V16_SCHEMA) raw0.execSQL(sql)
+        raw0.execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        raw0.execSQL("INSERT INTO t(v) VALUES('活库数据')")
+        raw0.version = 16
+        raw0.close()
+        for (s in arrayOf("-journal", "-wal", "-shm")) runCatching { File(dbFile.path + s).delete() }
+
+        val backup = File(dir, "conn_backup.db")
+        SQLiteDatabase.openOrCreateDatabase(backup, null).apply {
+            execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            execSQL("INSERT INTO t(v) VALUES('备份数据')")
+            version = 16
+            close()
+        }
+
+        // 真实读连接打开（注册进连接计数）
+        val helper = InboxDatabase(ctx)
+        helper.readableDatabase
+        assertEquals("连接计数应为 1", 1, DatabaseMaintenance.openConnectionCount())
+
+        var thrown: MemoryBackup.BackupFailedException? = null
+        try {
+            MemoryBackup.restore(dbFile.absolutePath, backup.absolutePath, waitMs = 400)
+        } catch (t: MemoryBackup.BackupFailedException) {
+            thrown = t
+        }
+        assertTrue("读连接打开必须拒绝恢复", thrown != null)
+        assertTrue("${thrown?.message} 应为 MAINTENANCE_BUSY",
+            thrown!!.message!!.contains("MAINTENANCE_BUSY"))
+        assertEquals("活库数据保留", 1,
+            SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { db ->
+                db.rawQuery("SELECT COUNT(*) FROM t WHERE v='活库数据'", null)
+                    .use { if (it.moveToFirst()) it.getInt(0) else -1 }
+            })
+
+        // 关闭已有连接 → 恢复成功
+        helper.close()
+        assertEquals("连接计数应为 0", 0, DatabaseMaintenance.openConnectionCount())
+        MemoryBackup.restore(dbFile.absolutePath, backup.absolutePath, waitMs = 1000)
+        val reopened = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        assertEquals("恢复后数据应为备份内容", 1,
+            reopened.rawQuery("SELECT COUNT(*) FROM t WHERE v='备份数据'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertEquals("活库数据不得混入", 0,
+            reopened.rawQuery("SELECT COUNT(*) FROM t WHERE v='活库数据'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertTrue("恢复后 integrity ok",
+            reopened.rawQuery("PRAGMA integrity_check", null).use {
+                it.moveToFirst() && "ok".equals(it.getString(0), ignoreCase = true) })
+        reopened.close()
+    }
+
+    /**
+     * B21：真实写连接打开时恢复同样拒绝（写连接持有文件句柄更深，替换分裂风险更高）。
+     */
+    @Test fun `B21 写连接打开时恢复拒绝`() {
+        val dbFile = ctx.getDatabasePath("zhuli_inbox.db")
+        dbFile.parentFile?.mkdirs()
+        // 播种 v16 样本（同上，避免 onUpgrade 缺表路径）
+        val raw0 = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        for (sql in V16_SCHEMA) raw0.execSQL(sql)
+        raw0.execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        raw0.execSQL("INSERT INTO t(v) VALUES('活库数据')")
+        raw0.version = 16
+        raw0.close()
+        for (s in arrayOf("-journal", "-wal", "-shm")) runCatching { File(dbFile.path + s).delete() }
+
+        val backup = File(dir, "conn2_backup.db")
+        SQLiteDatabase.openOrCreateDatabase(backup, null).apply {
+            execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            execSQL("INSERT INTO t(v) VALUES('备份数据')")
+            version = 16
+            close()
+        }
+
+        val helper = InboxDatabase(ctx)
+        helper.writableDatabase   // 真实写连接
+        assertEquals(1, DatabaseMaintenance.openConnectionCount())
+
+        var thrown: MemoryBackup.BackupFailedException? = null
+        try {
+            MemoryBackup.restore(dbFile.absolutePath, backup.absolutePath, waitMs = 400)
+        } catch (t: MemoryBackup.BackupFailedException) {
+            thrown = t
+        }
+        assertTrue("写连接打开必须拒绝恢复", thrown != null)
+        assertTrue("${thrown?.message} 应为 MAINTENANCE_BUSY",
+            thrown!!.message!!.contains("MAINTENANCE_BUSY"))
+        helper.close()
+    }
+
+    /**
+     * B22：维护期间（restore 已取得维护权）尝试创建新连接必须被阻止 ——
+     * 不是 mock：直接持有维护权后走 InboxDatabase 的真实连接入口。
+     */
+    @Test fun `B22 维护期间新连接创建被阻止`() {
+        DatabaseMaintenance.resetForTest()
+        assertTrue(DatabaseMaintenance.acquireMaintenance(1000))
+        try {
+            var thrown: DatabaseMaintenance.MaintenanceActiveException? = null
+            try {
+                InboxDatabase(ctx).readableDatabase
+            } catch (t: DatabaseMaintenance.MaintenanceActiveException) {
+                thrown = t
+            }
+            assertNotNull("维护期间新连接必须被阻止", thrown)
+            assertEquals(0, DatabaseMaintenance.openConnectionCount())
+        } finally {
+            DatabaseMaintenance.releaseMaintenance()
+        }
+        // 释放后可正常创建连接
+        val helper = InboxDatabase(ctx)
+        helper.readableDatabase
+        assertEquals(1, DatabaseMaintenance.openConnectionCount())
+        helper.close()
+        assertEquals(0, DatabaseMaintenance.openConnectionCount())
     }
 }

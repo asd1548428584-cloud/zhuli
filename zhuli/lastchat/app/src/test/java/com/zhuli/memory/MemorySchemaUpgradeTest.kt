@@ -35,6 +35,14 @@ class MemorySchemaUpgradeTest {
 
     private lateinit var ctx: Context
     private val dbName = "zhuli_inbox.db"
+    private val helpers = mutableListOf<InboxDatabase>()
+
+    /** 打开库并登记 helper（tearDown 统一 close —— 连接生命周期必须归还计数）。 */
+    private fun openHelper(): InboxDatabase {
+        val helper = InboxDatabase(ctx)
+        helpers += helper
+        return helper
+    }
 
     /** 真实 v16 库里的 15 张业务表。 */
     private val v16Tables = listOf(
@@ -61,6 +69,9 @@ class MemorySchemaUpgradeTest {
 
     @After
     fun tearDown() {
+        helpers.forEach { runCatching { it.close() } }
+        helpers.clear()
+        DatabaseMaintenance.resetForTest()
         ctx.deleteDatabase(dbName)
     }
 
@@ -76,7 +87,7 @@ class MemorySchemaUpgradeTest {
     fun `完整 v16 库升级到 v17 旧表旧索引与存量数据全部保留`() {
         val before = buildFullV16Db()
 
-        val upgraded = InboxDatabase(ctx)
+        val upgraded = openHelper()
         val r = upgraded.readableDatabase
 
         assertEquals("升级后版本应为 18", 18, userVersion(r))
@@ -116,7 +127,7 @@ class MemorySchemaUpgradeTest {
     @Test
     fun `完整 v16 库升级后 6 张新表齐全且全空`() {
         buildFullV16Db()
-        val upgraded = InboxDatabase(ctx)
+        val upgraded = openHelper()
         val r = upgraded.readableDatabase
 
         for (t in MemorySchema.BASE_TABLES) {
@@ -168,7 +179,7 @@ class MemorySchemaUpgradeTest {
 
         // 2) 只调 onUpgrade(16,17)，**不经过 helper 打开**，因此 onOpen 的
         //    ensureColumns 不会参与 —— 否则它自动补列会把"结构漂移"掩盖成"结构一致"。
-        val helper = InboxDatabase(ctx)
+        val helper = openHelper()
         helper.onUpgrade(raw, 16, 17)
 
         // 3) 在**同一个连接**上重读并逐表逐列比对
@@ -226,7 +237,7 @@ class MemorySchemaUpgradeTest {
         // 前置：只读库上确实一张 v17 表都没有
         for (t in MemorySchema.BASE_TABLES) assertFalse(tableExists(ro, t))
 
-        val helper = InboxDatabase(ctx)
+        val helper = openHelper()
         var thrown: Throwable? = null
         try {
             helper.onUpgrade(ro, 16, 17)
@@ -274,7 +285,7 @@ class MemorySchemaUpgradeTest {
 
         var thrown: Throwable? = null
         try {
-            InboxDatabase(ctx).writableDatabase
+            openHelper().writableDatabase
         } catch (t: Throwable) {
             thrown = t
         }
@@ -317,11 +328,11 @@ class MemorySchemaUpgradeTest {
     @Test
     fun `升级成功后版本由 helper 正常推进到 17`() {
         buildFullV16Db()
-        val upgraded = InboxDatabase(ctx)
+        val upgraded = openHelper()
         assertEquals(18, userVersion(upgraded.readableDatabase))
         // 再关再开，版本稳定、不自增
         upgraded.close()
-        val again = InboxDatabase(ctx)
+        val again = openHelper()
         assertEquals(18, userVersion(again.readableDatabase))
         again.close()
     }
