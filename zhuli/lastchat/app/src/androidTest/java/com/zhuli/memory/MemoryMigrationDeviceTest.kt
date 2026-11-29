@@ -406,6 +406,83 @@ class MemoryMigrationDeviceTest {
         backupFile.delete()
     }
 
+    /**
+     * D09：模拟器真实 SQLite —— 连接生命周期与维护互斥：
+     * helper 打开 → 计数 1；并发获取不重复登记；close 后归零；全部关闭后恢复成功。
+     */
+    @Test
+    fun D09_lifecycle_countsAndRestore() {
+        DatabaseMaintenance.resetForTest()
+        val dbFile = ctx.getDatabasePath("lifecycle_dev.db")
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+        for (s in arrayOf("-journal", "-wal", "-shm")) runCatching { File(dbFile.path + s).delete() }
+
+        // 并发获取 readable：真实 SQLite 连接只登记一次
+        val helper = openDevHelper()
+        val threads = (1..4).map {
+            Thread { runCatching { helper.getReadableDatabase() } }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(3000) }
+        assertEquals("并发打开计数应为 1", 1, DatabaseMaintenance.openConnectionCount())
+
+        // close：真实关闭后计数归零
+        helper.close()
+        assertEquals("close 后计数应为 0", 0, DatabaseMaintenance.openConnectionCount())
+
+        // 全部真实关闭 → 恢复成功
+        val backupFile = File(ctx.cacheDir, "d09_backup_${System.nanoTime()}.db")
+        val rawB = ctx.openOrCreateDatabase(backupFile.absolutePath, Context.MODE_PRIVATE, null)
+        rawB.execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        rawB.execSQL("INSERT INTO t(v) VALUES('备份')")
+        rawB.version = 16
+        rawB.close()
+        MemoryBackup.restore(dbFile.absolutePath, backupFile.absolutePath, waitMs = 2000)
+
+        val reopened = ctx.openOrCreateDatabase(dbFile.absolutePath, Context.MODE_PRIVATE, null)
+        assertEquals("恢复后数据应为备份内容", 1,
+            reopened.rawQuery("SELECT COUNT(*) FROM t WHERE v='备份'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertTrue("恢复后 integrity ok",
+            reopened.rawQuery("PRAGMA integrity_check", null).use {
+                it.moveToFirst() && "ok".equals(it.getString(0), ignoreCase = true) })
+        reopened.close()
+        backupFile.delete()
+    }
+
+    /**
+     * D10：模拟器真实 SQLite —— 打开失败（databases 目录被文件占用）必须回滚登记，
+     * 不泄漏计数，close 不崩。JVM/设备对垃圾字节的反应不同，父目录构造两边都确定失败。
+     */
+    @Test
+    fun D10_openFailure_rollsBackRegistration() {
+        DatabaseMaintenance.resetForTest()
+        val dbFile = ctx.getDatabasePath("lifecycle_fail.db")
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+        val parent = dbFile.parentFile!!
+        val parentPath = parent.absolutePath
+        parent.deleteRecursively()
+        File(parentPath).writeBytes(byteArrayOf(9, 9, 9))   // 目录变文件
+
+        val helper = InboxDatabase(ctx)
+        var thrown: Throwable? = null
+        try {
+            helper.getReadableDatabase()
+        } catch (t: Throwable) {
+            thrown = t
+        }
+        assertTrue("父路径被文件占用时打开应失败：${thrown?.javaClass?.simpleName}", thrown != null)
+        assertEquals("打开失败后计数必须为 0（不泄漏）",
+            0, DatabaseMaintenance.openConnectionCount())
+        // close 不应崩（未登记路径）
+        helper.close()
+        // 恢复目录
+        File(parentPath).delete()
+        parent.mkdirs()
+    }
+
     // ==================== 工具 ====================
 
     private fun count(db: SQLiteDatabase, table: String): Int =

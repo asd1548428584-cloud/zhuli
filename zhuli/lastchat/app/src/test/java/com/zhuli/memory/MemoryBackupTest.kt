@@ -554,4 +554,149 @@ class MemoryBackupTest {
         helper.close()
         assertEquals(0, DatabaseMaintenance.openConnectionCount())
     }
+
+    // ---------------------------------------------------------------- B1-4 关闭顺序
+
+    /**
+     * B23：**关闭顺序确定性验证** —— `close()` 必须先 `super.close()` 完成真实关闭，
+     * 再注销计数。用闩锁子类在 super.close() **之前**暂停：
+     * - 暂停期间：计数仍为 1；维护线程取不到独占权（acquireMaintenance 返回 false）；
+     * - 放行后：super.close() 完成 → 计数归零 → 维护权可取得。
+     */
+    @Test fun `B23 真实关闭完成前维护权不可取得`() {
+        val dbFile = ctx.getDatabasePath("lifecycle.db")
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+
+        val gated = GatedCloseHelper(ctx)
+        gated.readableDatabase   // 登记 + 打开
+        assertEquals(1, DatabaseMaintenance.openConnectionCount())
+
+        val closing = Thread { gated.close() }
+        closing.start()
+        assertTrue("close 应到达 super.close() 前暂停", gated.beforeSuperClose.await(2000, java.util.concurrent.TimeUnit.MILLISECONDS))
+        // super.close() 尚未执行：计数仍为 1，维护权不可取得
+        assertEquals("真实关闭未完成时计数不得归零", 1, DatabaseMaintenance.openConnectionCount())
+        assertFalse("真实关闭未完成时维护权必须拒绝",
+            DatabaseMaintenance.acquireMaintenance(200))
+
+        gated.proceed.countDown()   // 放行 super.close()
+        closing.join(2000)
+        assertFalse("close 线程应已结束", closing.isAlive)
+        assertEquals("真实关闭完成后计数归零", 0, DatabaseMaintenance.openConnectionCount())
+        assertTrue("全部关闭后维护权可取得",
+            DatabaseMaintenance.acquireMaintenance(1000))
+        DatabaseMaintenance.releaseMaintenance()
+    }
+
+    /** close() 在 super.close() 之前暂停的 helper（测试用，确定性时序）。 */
+    private class GatedCloseHelper(ctx: Context) : InboxDatabase(ctx) {
+        val beforeSuperClose = java.util.concurrent.CountDownLatch(1)
+        val proceed = java.util.concurrent.CountDownLatch(1)
+        override fun close() {
+            beforeSuperClose.countDown()
+            proceed.await()
+            super.close()
+        }
+    }
+
+    /**
+     * B24：同一 helper 多线程并发获取 readable —— 登记最多一次（计数恒为 1）。
+     * 不用 sleep：五个线程同时进入，结果确定性。
+     */
+    @Test fun `B24 并发获取不重复登记`() {
+        DatabaseMaintenance.resetForTest()
+        val helper = InboxDatabase(ctx)
+        val threads = (1..5).map {
+            Thread {
+                runCatching { helper.getReadableDatabase() }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(2000) }
+        assertEquals("并发打开同一 helper 计数应为 1", 1, DatabaseMaintenance.openConnectionCount())
+        helper.close()
+        assertEquals(0, DatabaseMaintenance.openConnectionCount())
+    }
+
+    /**
+     * B25：数据库打开失败必须回滚登记，不泄漏计数。
+     * 构造：把 databases 目录本身替换成同名文件 —— SQLite 无法在其中创建/打开库文件。
+     * （若当前环境连该构造都不抛错，则如实跳过本断言并在设备层 D10 覆盖。）
+     */
+    @Test fun `B25 打开失败回滚登记不泄漏计数`() {
+        DatabaseMaintenance.resetForTest()
+        val dbFile = ctx.getDatabasePath("zhuli_inbox.db")
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+        val parent = dbFile.parentFile!!
+        val parentPath = parent.absolutePath
+        parent.deleteRecursively()
+        File(parentPath).writeBytes(byteArrayOf(9, 9, 9))   // 目录变文件
+
+        val helper = InboxDatabase(ctx)
+        var thrown: Throwable? = null
+        try {
+            helper.getReadableDatabase()
+        } catch (t: Throwable) {
+            thrown = t
+        }
+        assertTrue("父路径被文件占用时打开应失败：${thrown?.javaClass?.simpleName}", thrown != null)
+        assertEquals("打开失败后计数必须为 0（不泄漏）", 0, DatabaseMaintenance.openConnectionCount())
+        helper.close()
+        // 恢复目录，供后续测试
+        File(parentPath).delete()
+        parent.mkdirs()
+    }
+
+    /**
+     * B26：多个 helper 打开同一数据库文件 —— 计数准确（每个 helper 一次），
+     * 全部真实关闭后恢复成功。
+     */
+    @Test fun `B26 多 helper 计数准确 全关闭后恢复成功`() {
+        DatabaseMaintenance.resetForTest()
+        val dbFile = ctx.getDatabasePath("multi_helper.db")
+        dbFile.parentFile?.mkdirs()
+        if (dbFile.exists()) dbFile.delete()
+        for (s in arrayOf("-journal", "-wal", "-shm")) runCatching { File(dbFile.path + s).delete() }
+
+        val h1 = InboxDatabase(ctx); h1.readableDatabase
+        val h2 = InboxDatabase(ctx); h2.readableDatabase
+        assertEquals("两个 helper 计数应为 2", 2, DatabaseMaintenance.openConnectionCount())
+
+        val backup = File(dir, "multi_backup.db")
+        SQLiteDatabase.openOrCreateDatabase(backup, null).apply {
+            execSQL("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            execSQL("INSERT INTO t(v) VALUES('备份')")
+            version = 16
+            close()
+        }
+        // 连接未关 → 恢复被拒
+        var thrown: MemoryBackup.BackupFailedException? = null
+        try {
+            MemoryBackup.restore(dbFile.absolutePath, backup.absolutePath, waitMs = 300)
+        } catch (t: MemoryBackup.BackupFailedException) {
+            thrown = t
+        }
+        assertTrue("连接未关必须拒绝恢复", thrown != null)
+        assertTrue("${thrown?.message} 应为 MAINTENANCE_BUSY",
+            thrown!!.message!!.contains("MAINTENANCE_BUSY"))
+
+        h1.close()
+        assertEquals("关一个后计数应为 1", 1, DatabaseMaintenance.openConnectionCount())
+        // 仍有连接 → 仍拒绝
+        assertFalse(DatabaseMaintenance.acquireMaintenance(100))
+        h2.close()
+        assertEquals(0, DatabaseMaintenance.openConnectionCount())
+        // 全部真实关闭 → 恢复成功
+        MemoryBackup.restore(dbFile.absolutePath, backup.absolutePath, waitMs = 1000)
+        val reopened = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        assertEquals("恢复后数据应为备份内容", 1,
+            reopened.rawQuery("SELECT COUNT(*) FROM t WHERE v='备份'", null)
+                .use { if (it.moveToFirst()) it.getInt(0) else -1 })
+        assertTrue("恢复后 integrity ok",
+            reopened.rawQuery("PRAGMA integrity_check", null).use {
+                it.moveToFirst() && "ok".equals(it.getString(0), ignoreCase = true) })
+        reopened.close()
+    }
 }

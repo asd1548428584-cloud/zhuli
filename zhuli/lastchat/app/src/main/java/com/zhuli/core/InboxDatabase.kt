@@ -33,33 +33,66 @@ open class InboxDatabase(context: Context) :
      * 数据库维护互斥（[DatabaseMaintenance]）：本 helper 打开的连接注册进连接计数，
      * close() 时注销 —— 生产代码所有读写连接都从这里进出（MemoryStore/MemoryMigrator
      * 只接收已打开的 db，不自建连接），因此 restore 的独占维护权检查覆盖全部真实连接。
+     *
+     * 顺序契约（**先真正关闭，再注销**）：[close] 必须先 `super.close()` 完成 SQLite
+     * 连接关闭，才 `releaseConnection()` —— 否则维护线程可能在计数归零瞬间取得独占权
+     * 替换数据库，而连接尚未真正关闭（连接分裂）。登记/注销都在 [lifecycleLock] 内，
+     * open 与 close 串行化：同一 helper 内不会并发重复登记，也不会在关闭期间被重开。
      */
     @Volatile
     private var maintenanceAcquired = false
 
-    private fun maintenanceAcquireIfNeeded() {
-        if (!maintenanceAcquired) {
-            DatabaseMaintenance.acquireConnection("InboxDatabase")
-            maintenanceAcquired = true
-        }
-    }
+    /** open/close 串行化锁（同一 helper 内）。 */
+    private val lifecycleLock = Any()
 
     override fun getReadableDatabase(): SQLiteDatabase {
-        maintenanceAcquireIfNeeded()
-        return super.getReadableDatabase()
+        synchronized(lifecycleLock) {
+            if (!maintenanceAcquired) {
+                DatabaseMaintenance.acquireConnection("InboxDatabase")
+                maintenanceAcquired = true
+            }
+            return try {
+                super.getReadableDatabase()
+            } catch (t: Throwable) {
+                DatabaseMaintenance.releaseConnection()
+                maintenanceAcquired = false
+                throw t
+            }
+        }
     }
 
     override fun getWritableDatabase(): SQLiteDatabase {
-        maintenanceAcquireIfNeeded()
-        return super.getWritableDatabase()
+        synchronized(lifecycleLock) {
+            if (!maintenanceAcquired) {
+                DatabaseMaintenance.acquireConnection("InboxDatabase")
+                maintenanceAcquired = true
+            }
+            return try {
+                super.getWritableDatabase()
+            } catch (t: Throwable) {
+                DatabaseMaintenance.releaseConnection()
+                maintenanceAcquired = false
+                throw t
+            }
+        }
     }
 
     override fun close() {
-        if (maintenanceAcquired) {
+        synchronized(lifecycleLock) {
+            if (!maintenanceAcquired) {
+                super.close()
+                return
+            }
+            try {
+                super.close()   // 先真正关闭 SQLite 连接
+            } catch (t: Throwable) {
+                // 关闭失败：连接状态未知，**保留登记**（宁可让恢复被拒，也不谎报已关闭）
+                throw t
+            }
+            // 确认关闭完成后才注销；maintenanceAcquired 守卫保证最多一次
             DatabaseMaintenance.releaseConnection()
             maintenanceAcquired = false
         }
-        super.close()
     }
 
     companion object {
