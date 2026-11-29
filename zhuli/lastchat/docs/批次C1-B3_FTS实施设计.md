@@ -1,0 +1,260 @@
+# 批次 C1-B3 FTS 完整实施设计
+
+> 配套《批次C1-B3_实施方案》§6。F1 已批准：FTS 从 B1-1B 移至本批，且**必须完整**。
+> 本文覆盖负责人指定的 9 项：探测 / 模式 / 索引 / 触发器 / 重建 / 一致性 / 不可用降级 / 后备检索 / 可观察性。
+> **计划文档，未写生产代码。**
+
+---
+
+## 1. 先定一件事：不用 FTS5 trigram，用 FTS4 + bigram
+
+项目里已经有一个 FTS：`inbox_fts`，用 **FTS5 + trigram**（`InboxDatabase.kt:296-302`），只服务收件箱。
+记忆侧**不能照搬**，三个理由：
+
+| 理由 | 事实 |
+|---|---|
+| **建不出来** | 部分 ROM（努比亚 MyOS）的 SQLite 没有 trigram tokenizer，`inbox_fts` 在这类机器上**根本不存在**（`InboxDatabase.kt:303-305` 的 try/catch 就是为它写的） |
+| **中文分词不需要 trigram** | 记忆的 `search_text` 已在应用层做过 2 字滑窗（`MemoryText.searchText`），进 FTS 时已是空格分隔的双字串，`simple` tokenizer 足够 |
+| **已被实测覆盖** | C1-A 的 `MemoryFtsRobolectricTest` 9 例验证过 FTS4 + 触发器的可行性，并分 `NATIVE`/`LEGACY` 两档跑出差异 |
+
+所以记忆 FTS 用：**FTS4 + `tokenize=simple` + 应用层 bigram**。
+两个 FTS 用不同方案是历史原因，**本批不统一**（统一属于 C2 的清理项）。
+
+---
+
+## 2. 能力探测（`FtsProbe`）
+
+### 2.1 三档，不是布尔
+
+| 档 | 判定 | 含义 |
+|---|---|---|
+| `TRIGGER` | FTS4 表能建 **且** 触发器能建 **且** 触发器能写入 | 最优，SQLite 自己同步 |
+| `APP_SYNC` | FTS4 表能建，但触发器建不出/写不进（如 `trusted_schema=OFF`） | 表可用，**应用层手动同步** |
+| `NONE` | FTS4 表都建不出来 | 只能 `LIKE` |
+
+**为什么不能用布尔 `ftsReady`**：布尔表达不了 `APP_SYNC` 这一档 —— "表建得出来但触发器写不进" 是真实存在的状态
+（C0.2 §2.6 已指出），布尔会把它误判成"可用"，结果写入静默丢失。
+
+### 2.2 探测方法（`detect(db)`）
+
+```
+建临时表 tmp_fts_probe USING fts4(x, tokenize=simple)     -- 失败 → NONE
+插一行 '杭州 州西'
+SELECT ... WHERE tmp_fts_probe MATCH '杭州'                -- 查不回 → NONE
+建临时触发器 tmp_trg AFTER INSERT ON <临时源表>            -- 失败 → APP_SYNC
+插一行 → 检查 FTS 是否多一行                               -- 没同步 → APP_SYNC
+清理：DROP TRIGGER / DROP TABLE / DROP 源表
+→ TRIGGER
+```
+
+**清理必须放 `finally`**：探测失败会留下临时对象，下次进 `onCreate` 会撞名。
+
+### 2.3 缓存与六道门
+
+缓存写到 `SharedPreferences`（key: `memory.fts.mode`），**任一道不满足就重探**：
+
+| 门 | 失效条件 | 为什么 |
+|---|---|---|
+| G1 | `DB_VERSION` 变了 | 结构变了，上次结论不作数 |
+| G2 | `sqlite_version()` 变了 | ROM 升级会换 SQLite |
+| G3 | 上次探测结果为 `NONE` 或 `APP_SYNC` | 不信任降级结论，下次再试一次（可能 ROM 修了） |
+| G4 | 连续失败 ≥ 3 次 | 连续失败才认命，避免每次启动都探测（每次探测要建/删 4 个对象） |
+| G5 | 缓存超过 7 天 | 兜底 |
+| G6 | App `versionCode` 变了 | 发版可能带新逻辑 |
+
+**为什么 G3 要"再试"**：`NONE` 可能是当次磁盘临时满或库被锁，不是能力缺失。但也不能每次都试 —— 所以用 G4 计数兜底。
+
+---
+
+## 3. 表与触发器（照 C0.2 §2.6，逐字实现）
+
+```sql
+CREATE VIRTUAL TABLE IF NOT EXISTS zhuli_memory_fts
+  USING fts4(search_text, tokenize=simple);
+
+CREATE TRIGGER IF NOT EXISTS zhuli_memory_fts_ai
+AFTER INSERT ON zhuli_memory_item BEGIN
+  INSERT INTO zhuli_memory_fts(rowid, search_text) VALUES (new.id, new.search_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS zhuli_memory_fts_au
+AFTER UPDATE OF search_text, status ON zhuli_memory_item BEGIN
+  DELETE FROM zhuli_memory_fts WHERE rowid = old.id;
+  INSERT INTO zhuli_memory_fts(rowid, search_text)
+    SELECT new.id, new.search_text WHERE new.status <> 'DELETED';
+END;
+
+CREATE TRIGGER IF NOT EXISTS zhuli_memory_fts_ad
+AFTER DELETE ON zhuli_memory_item BEGIN
+  DELETE FROM zhuli_memory_fts WHERE rowid = old.id;
+END;
+```
+
+**两个必须照做的点**（都是实测逼出来的）：
+
+1. **不用 `'delete'` 特殊命令**。在普通 FTS4 表上执行
+   `INSERT INTO fts(fts,rowid,search_text) VALUES('delete', old.id, ...)` 会报 `SQL logic error`。
+   改用 `DELETE FROM fts WHERE rowid=?`。
+2. **`AFTER UPDATE OF search_text, status`**，不是 `AFTER UPDATE`。
+   否则每次 `times_retrieved++`、`confidence` 微调都触发一次 FTS 删+插，白烧 IO。
+
+---
+
+## 4. 三档行为差异（写清楚，别让实现者猜）
+
+| 动作 | `TRIGGER` | `APP_SYNC` | `NONE` |
+|---|---|---|---|
+| 插入记忆 | 触发器自动 | `MemoryStore.insert` 事务内手动 `INSERT INTO fts` | 不写 FTS |
+| 更新 | 触发器自动（仅 search_text/status） | Store 内手动 `DELETE` + `INSERT` | 不写 |
+| 软删 | 触发器自动摘掉 | 手动 `DELETE` | 不写 |
+| 恢复 | 触发器自动挂回 | 手动 `INSERT` | 不写 |
+| 检索 | `MATCH` | `MATCH` | `LIKE` |
+
+**`APP_SYNC` 的同步必须与主写入同一个事务** —— 分两个事务会出现"记忆写进去了、索引没写"的裂口。
+
+---
+
+## 5. 存量重建（迁移期专用路径）
+
+**迁移期不靠触发器**：2 万行逐行触发 FTS 写入，比一次性灌慢一个数量级（C0.2 §2.6 已实测）。
+
+```
+1. 不建触发器（此时 ftsMode 已探测，但先不建 TRIGGER）
+2. 灌 item（迁移主体）
+3. 一次性：INSERT INTO zhuli_memory_fts(rowid, search_text)
+           SELECT id, search_text FROM zhuli_memory_item WHERE status <> 'DELETED'
+4. 校验：COUNT(fts) == COUNT(item WHERE status<>'DELETED')
+5. 建触发器
+```
+
+**顺序不能反**：先建触发器再灌数据，每行都会触发一次 FTS 写入，2 万行 = 2 万次 × 2（删+插）。
+
+### 5.1 运行期重建（`rebuildFts`）
+
+用于"索引与数据失配"的修复：
+
+```
+DELETE FROM zhuli_memory_fts;                              -- 清空
+INSERT INTO zhuli_memory_fts(rowid, search_text)
+  SELECT id, search_text FROM zhuli_memory_item WHERE status <> 'DELETED';
+SELECT COUNT(*) ... 与源表比对
+```
+
+**重建期间必须挡住写入**（Store 的写方法加锁），否则重建会丢掉期间新增的行。
+
+---
+
+## 6. 一致性验证（三道）
+
+| # | 检查 | SQL / 方法 | 频率 |
+|---|---|---|---|
+| V1 | 行数一致 | `COUNT(fts) == COUNT(item WHERE status<>'DELETED')` | 迁移末尾 + 每次自检 |
+| V2 | 抽样内容一致 | 随机 20 行，比对 `fts.search_text` 与 `item.search_text` | 自检 |
+| V3 | 检索可用 | 取一条记忆的 2 字词做 `MATCH`，必须命中它自己 | 自检 |
+
+**V3 是最有说服力的**：行数对得上但索引全是空的（`search_text=''`），V1/V2 可能漏，V3 一定露。
+
+---
+
+## 7. 检索衔接（FTS 与 LIKE 怎么统一）
+
+### 7.1 查询构造
+
+```
+用户输入 "杭州西湖"
+  → MemoryText.norm       → "杭州西湖"
+  → MemoryText.queryExpr  → "\"杭州\" OR \"州西\" OR \"西湖\""
+  → TRIGGER/APP_SYNC 档：WHERE zhuli_memory_item.id IN (
+        SELECT rowid FROM zhuli_memory_fts WHERE zhuli_memory_fts MATCH ?
+    )
+  → NONE 档：WHERE search_text LIKE '%' || ? || '%' ESCAPE '\'   （likeEscape 已实现）
+```
+
+### 7.2 四个约束不能丢
+
+无论哪一档，检索都必须同时带：
+
+1. `status IN ('ACTIVE','CANDIDATE')`（不搜已删/已过期）
+2. `scope_type/scope_id IN (允许的 scope)`（作用域隔离）
+3. `sensitivity <= 1`（SECRET 不落库，这里只是防御）
+4. 生效区间：`(LB) <= now AND ((UB) = 0 OR now < (UB))`（`MemoryText.LB_SQL` / `UB_SQL`）
+
+**FTS 只负责"字面命中"，不负责过滤**。把过滤写进 FTS 查询会漏掉 `NONE` 档。
+
+### 7.3 排序
+
+`MemoryRanker` 的排序规则不变（字面/实体/语义/近期加权）。
+FTS 只提供 `match` 信号（是否命中），分值与 B1-1B 前一致。
+
+---
+
+## 8. 不可用时的降级（`NONE`）
+
+| 项 | 行为 |
+|---|---|
+| 写入 | 完全不受影响（不写 FTS） |
+| 检索 | `LIKE '%kw%'`，`MemoryText.likeEscape` 转义 `% _ \` |
+| 性能 | 2 万行全表扫描，实测预计 20–40ms（可接受，因为 `idx_mi_slot` 会先缩小范围） |
+| **可观察性** | 记忆页顶部显示"当前为简化检索（关键词精确匹配）"，`ZhuliSelfCheck` 增加一项"FTS 不可用" |
+| 日志 | 每次降级探测记一条 `Log.w`，**不记用户内容** |
+
+**用户要求"FTS 故障时不能假装检索成功"**：所以 `NONE` 档必须**在 UI 上可见**，
+而不是悄悄换成 LIKE 让用户以为全文检索还正常。
+
+---
+
+## 9. 性能与体积
+
+| 指标 | 预估值 | 依据 |
+|---|---|---|
+| FTS 表体积 | 约 0.6–0.9 × `search_text` 总长 | FTS4 的倒排索引 ≈ 原文 × 0.7 |
+| 2 万行增量 | 约 8–12 MB | `search_text` 平均 60 字符 × 2 万 |
+| 插入开销 | +0.2ms/行（TRIGGER 档） | 一次额外 INSERT |
+| 检索开销 | 2–5ms（MATCH）vs 20–40ms（LIKE） | 预估，需设备实测 |
+
+**体积结论**：可接受，但必须在 C1-B 验收时记录实测值 —— 如果超过 20MB，考虑只索引 `subject` + `value` 而非整个 `content`。
+
+---
+
+## 10. 设备验证清单（Robolectric 不能代替）
+
+Robolectric 用自己打包的 SQLite，与目标 ROM 的 `libsqlite.so` **不是同一个二进制**
+（`MemoryFtsRobolectricTest` 类注释已自述）。所以以下必须在真机跑：
+
+| # | 项 | 判定 |
+|---|---|---|
+| D1 | `fts4` 模块存在 | `SELECT 1 FROM pragma_compile_options WHERE compile_options LIKE '%FTS4%'` |
+| D2 | `detect()` 返回的档位 | 记录实际值（努比亚 Z70 Ultra 预期 `NONE` 或 `APP_SYNC`） |
+| D3 | 触发器能否建 | 建 3 个触发器后 `sqlite_master` 有 3 行 |
+| D4 | 插入后 FTS 是否多一行 | `TRIGGER` 档必须同步 |
+| D5 | 中文检索命中 | 造一条"杭州西湖"，搜"西湖"必须命中 |
+| D6 | `NONE` 档 LIKE 命中 | 同上，走 LIKE 路径 |
+| D7 | 2 万行迁移耗时 | 记录秒数 |
+| D8 | 库体积变化 | 记录迁移前后文件大小 |
+
+**D2 是关键**：努比亚 ROM 连 FTS5 trigram 都建不出来，FTS4 也可能 `NONE`。
+如果真机是 `NONE`，那么"FTS 完整实现"在用户设备上的实际收益是 **0** —— 这一点必须在批准前说清楚，
+不能让负责人以为做完就有全文检索。
+
+---
+
+## 11. 与 `inbox_fts` 的关系（别搞混）
+
+| | `inbox_fts` | `zhuli_memory_fts` |
+|---|---|---|
+| 服务对象 | 收件箱原始消息 | 记忆条目 |
+| 技术 | FTS5 + trigram | FTS4 + simple + bigram |
+| 内容列 | `title` + `text`（原文） | `search_text`（预处理后的双字串） |
+| 建不出时 | 静默放弃，走 LIKE（`InboxDatabase.kt:294-305`） | 走 `NONE` 档，**UI 可见提示** |
+| 本批是否改 | **否** | 新建 |
+
+两者**共存但不互相引用**。`inbox_fts` 的建表失败处理不需要改。
+
+---
+
+## 12. 本批不做
+
+- 不统一两个 FTS 的技术方案（属 C2）；
+- 不做 FTS 的增量重建/差异修复（`rebuildFts` 是全量）；
+- 不做多语言分词（`simple` tokenizer + bigram 已覆盖中英文的字符级匹配）；
+- 不把 FTS 用于向量检索（那是 `MemoryEmbedding` 的职责）。
