@@ -81,7 +81,51 @@ class MemoryStore(private val db: SQLiteDatabase) {
      * Rejected 零写入；Duplicate 零副作用。
      */
     fun insert(draft: MemoryDraft, now: Long): InsertResult = write { d ->
-        MemoryGuard.check(draft)?.let { return@write InsertResult.Rejected(it) }
+        insertInternal(d, draft, now, null, null)
+    }
+
+    /**
+     * 迁移专用入口（P1-2）：运行期写入永远由 R 规则决定状态，
+     * 但历史行的 ACTIVE/SUPERSEDED/DELETED/EXPIRED/REJECTED 是既成事实，必须原样保留。
+     * 仍走 MemoryGuard、去重、证据与事务，不绕过任何约束。
+     */
+    fun migrateInsert(
+        draft: MemoryDraft,
+        now: Long,
+        status: MemoryStatus,
+        validUntil: Long,
+    ): InsertResult = write { d ->
+        val result = insertInternal(d, draft, now, status, validUntil)
+        if (result is InsertResult.Created) {
+            val extra = android.content.ContentValues().apply {
+                when (status) {
+                    MemoryStatus.DELETED -> {
+                        put("deleted_at", now)
+                        put("invalidated_at", now)
+                        put("pre_delete_status", "ACTIVE")
+                    }
+                    MemoryStatus.EXPIRED -> {
+                        put("invalidated_at", if (validUntil > 0) validUntil else now)
+                    }
+                    MemoryStatus.REJECTED, MemoryStatus.SUPERSEDED -> {
+                        put("invalidated_at", now)
+                    }
+                    else -> Unit
+                }
+            }
+            if (extra.size() > 0) d.update(T_MEM_ITEM, extra, "id=?", arrayOf(result.id.toString()))
+        }
+        result
+    }
+
+    private fun insertInternal(
+        d: SQLiteDatabase,
+        draft: MemoryDraft,
+        now: Long,
+        forcedStatus: MemoryStatus?,
+        forcedValidUntil: Long?,
+    ): InsertResult {
+        MemoryGuard.check(draft)?.let { return InsertResult.Rejected(it) }
 
         val subjectKey = MemoryText.norm(draft.subject)
         val normValue = MemoryText.norm(draft.value)
@@ -120,16 +164,16 @@ class MemoryStore(private val db: SQLiteDatabase) {
                     "WHERE e.memory_id=? AND s.independent_key=? LIMIT 1",
                 arrayOf(existing.toString(), independentKey),
             ).use { it.moveToFirst() }
-            if (sameSource) return@write InsertResult.Duplicate
+            if (sameSource) return InsertResult.Duplicate
 
             val sourceId = insertSource(d, draft.source, draft.excerpt, rawText, now)
             addEvidence(d, existing, sourceId, EvidenceRole.SUPPORTING, now)
             refreshReinforced(d, existing, now)
-            return@write InsertResult.Reinforced(existing, independentCount(d, existing))
+            return InsertResult.Reinforced(existing, independentCount(d, existing))
         }
 
         val sourceId = insertSource(d, draft.source, draft.excerpt, rawText, now)
-        val status = if (draft.forceCandidate) MemoryStatus.CANDIDATE else MemoryStatus.ACTIVE
+        val status = forcedStatus ?: if (draft.forceCandidate) MemoryStatus.CANDIDATE else MemoryStatus.ACTIVE
         val values = itemValues(
             memoryType = draft.memoryType,
             subject = draft.subject,
@@ -153,7 +197,7 @@ class MemoryStore(private val db: SQLiteDatabase) {
             eventStart = draft.eventStart,
             eventEnd = draft.eventEnd,
             validFrom = draft.worldFrom,
-            validUntil = draft.worldUntil,
+            validUntil = forcedValidUntil ?: draft.worldUntil,
             observedAt = now,
             recordedAt = now,
             updatedAt = now,
@@ -162,8 +206,8 @@ class MemoryStore(private val db: SQLiteDatabase) {
         )
         val id = d.insertOrThrow(T_MEM_ITEM, null, values)
         addEvidence(d, id, sourceId, EvidenceRole.PRIMARY, now)
-        syncFts(d, id, searchText)
-        InsertResult.Created(id, status)
+        syncFts(d, id, if (status.isActionable) searchText else null)
+        return InsertResult.Created(id, status)
     }
 
     /** 新值 ACTIVE（USER_CONFIRMED / 1.0）；旧值 SUPERSEDED + CORRECTS（新 → 旧）。 */
