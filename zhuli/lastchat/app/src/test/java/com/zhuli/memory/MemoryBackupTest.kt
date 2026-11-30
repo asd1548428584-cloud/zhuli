@@ -166,7 +166,7 @@ class MemoryBackupTest {
         assertNotNull("重新升级应成功", report)
         assertEquals("failed=0", 0, report!!.failed)
         val db = helper.readableDatabase
-        assertEquals("版本应为 18", 18, db.rawQuery("PRAGMA user_version", null)
+        assertEquals("版本应为 19", 19, db.rawQuery("PRAGMA user_version", null)
             .use { if (it.moveToFirst()) it.getInt(0) else -1 })
         val hits = MemoryStore(db).searchItems("文三", 2_000_000L)  // bigram 检索用两字词
         assertEquals("恢复后记忆可查询", 1, hits.size)

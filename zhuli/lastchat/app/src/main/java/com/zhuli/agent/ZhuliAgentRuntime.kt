@@ -100,6 +100,8 @@ object ZhuliAgentRuntime : KoinComponent {
                 router = _router, tools = _tools, store = _store, policy = PolicyEngine(),
                 onEvent = { msg -> com.zhuli.core.ZhuliLog.i("zhuli.agent", msg) },
                 memoryContext = memoryCtx,
+                // 批次3：规划器（云端/本地路由生成步骤）
+                planner = PlanSolver(router = _router, clock = { System.currentTimeMillis() }),
             )
             // 上次进程没跑完的任务不能留在 RUNNING —— 恢复时从 PAUSED 接着跑
             _store.markOrphansPaused(System.currentTimeMillis())
@@ -169,6 +171,23 @@ object ZhuliAgentRuntime : KoinComponent {
     /** **仅测试**：把单例复位，让每个用例拿到干净的 DB/store（生产路径不调用）。 */
     fun resetForTest() {
         initialized = false
+    }
+
+    /** 批次3：用户确认计划后执行（[AgentLoop.confirmPlan] 包装）。 */
+    suspend fun confirmPlan(taskId: String): com.zhuli.agent.RunOutcome {
+        init(appCtx ?: throw IllegalStateException("runtime 未初始化"))
+        return _loop.confirmPlan(taskId)
+    }
+
+    /** 批次3：规划入口（[AgentLoop.planGoal] 包装；planner 已注入 loop）。 */
+    suspend fun planGoal(
+        goal: String,
+        origin: String = "chat",
+        sessionId: String = "",
+        localOnly: Boolean = false,
+    ): Pair<AgentPlan?, AgentTask>? {
+        init(appCtx ?: throw IllegalStateException("runtime 未初始化"))
+        return _loop.planGoal(goal, origin, sessionId = sessionId, localOnly = localOnly)
     }
 
     /** UI 取用的是同一个实例，不再每次 new 出一个没有授权/并发状态的空壳。 */

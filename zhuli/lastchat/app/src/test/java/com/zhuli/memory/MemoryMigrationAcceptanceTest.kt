@@ -167,7 +167,7 @@ class MemoryMigrationAcceptanceTest {
         val db = openDb()
         val report = InboxDatabase.lastMigrationReport
 
-        assertEquals("升级后版本应为 18", 18, userVersion(db))
+        assertEquals("升级后版本应为 19", 19, userVersion(db))
         assertNotNull("迁移账本应已生成", report)
         assertEquals("legacyRows", before.factCount, report!!.legacyRows)
         // inserted=15（1,2,3,4,5,10,11,20,21,30,40,41,42,54,55；55 未知状态仍迁移为 REJECTED）；

@@ -89,6 +89,9 @@ class ToolRegistry(tools: List<RegisteredTool>) {
 
     fun all(): List<RegisteredTool> = allTools()
 
+    /** 批次3：全部注册工具名（规划器校验 toolHint 用）。 */
+    fun names(): Set<String> = allTools().map { it.spec.name }.toSet()
+
     fun describe(): String = allTools().joinToString("\n") { t ->
         "· ${t.spec.name}（${t.risk.label}）${t.spec.description.take(40)}"
     }

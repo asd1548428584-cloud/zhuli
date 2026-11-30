@@ -122,7 +122,7 @@ open class InboxDatabase(context: Context) :
          * 一批一版本：如果 B1-1B 与 B1-3 共用 17，`onUpgrade` 无法表达
          * "建表做过、迁移没做"这个中间态 —— 升到 17 后 B1-3 再也触发不了 onUpgrade。
          */
-        private const val DB_VERSION = 18
+        private const val DB_VERSION = 19
 
         const val TABLE = "inbox"
         const val FTS_TABLE = "inbox_fts"
@@ -270,6 +270,9 @@ open class InboxDatabase(context: Context) :
         const val COL_T_STEPS = "step_count"
         /** v16：该任务是否只允许本机推理（隐私策略要能跨进程存活） */
         const val COL_T_LOCAL = "local_only"
+
+        /** 批次3：结构化计划（JSON；无计划为空串）。ALTER TABLE 增量加列，旧库零风险。 */
+        const val COL_T_PLAN = "plan_json"
 
         // 注意：skills 表已经占用了 COL_S_* 前缀，Agent 步骤统一用 COL_AS_*，否则同 object 内冲突
         const val COL_AS_ID = "id"
@@ -761,6 +764,8 @@ open class InboxDatabase(context: Context) :
         db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_key ON $TABLE_TOOL_EXEC($COL_TX_KEY)")
         // v16 同时给任务表补「只许本机推理」标记（隐私策略必须跨进程存活，不能只存在内存里）
         addColumnIfMissing(db, TABLE_TASK, "$COL_T_LOCAL INTEGER NOT NULL DEFAULT 0")
+        // 批次3：结构化计划列（新库直接带上；旧库由 onUpgrade 补）
+        addColumnIfMissing(db, TABLE_TASK, "$COL_T_PLAN TEXT NOT NULL DEFAULT ''")
     }
 
     private fun createSkillTable(db: SQLiteDatabase) {        db.execSQL(
@@ -933,6 +938,21 @@ open class InboxDatabase(context: Context) :
         // 结果就是"版本号到了、表没有"，而且 B1-3 再也触发不了 onUpgrade。
         if (oldVersion < 17) {
             MemorySchema.createAll(db, withUnique = true)
+        }
+        // v18→v19（批次3）：Agent 规划层 —— zhuli_agent_task 加 plan_json 列。
+        // 纯增量 ADD COLUMN（DEFAULT ''）：旧行 plan_json 为空串 = 无计划，行为与 v18 完全一致。
+        // 守卫用 newVersion >= 19：只有**升级到 19** 的路径才加列 —— 模拟的中间版本
+        // 升级（如 16→17）不得提前改结构（MemorySchemaUpgradeTest 钉住这一点）。
+        // 先查 PRAGMA table_info 再 ADD：升级中断重跑不会 duplicate column 报错。
+        if (oldVersion < 19 && newVersion >= 19 && tableExists(db, TABLE_TASK)) {
+            val hasPlan = db.rawQuery("PRAGMA table_info($TABLE_TASK)", null).use { c ->
+                while (c.moveToNext()) if (c.getString(1) == COL_T_PLAN) return@use true
+                false
+            }
+            if (!hasPlan) {
+                db.execSQL("ALTER TABLE $TABLE_TASK ADD COLUMN $COL_T_PLAN TEXT NOT NULL DEFAULT ''")
+                Log.i(TAG, "v19 迁移：$TABLE_TASK 加 $COL_T_PLAN 列")
+            }
         }
     }
 

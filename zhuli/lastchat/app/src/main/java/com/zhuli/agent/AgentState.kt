@@ -181,6 +181,14 @@ interface AgentStore {
      */
     fun transition(id: String, from: TaskStatus, to: TaskStatus, now: Long): Boolean
 
+    /**
+     * 批次3：计划读写（序列化在 zhuli_agent_task.plan_json 列）。
+     * 无计划返回 null；写计划幂等（覆盖同 id）。
+     */
+    fun getPlan(taskId: String): AgentPlan? = null
+
+    fun setPlan(taskId: String, plan: AgentPlan) {}
+
     fun appendStep(step: AgentStep): AgentStep
     fun steps(taskId: String): List<AgentStep>
     fun stepsCount(taskId: String): Int

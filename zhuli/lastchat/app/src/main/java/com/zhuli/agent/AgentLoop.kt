@@ -55,6 +55,8 @@ class AgentLoop(
     private val onEvent: (String) -> Unit = {},
     /** C3：长期记忆注入；null = 不注入（旧行为）。 */
     private val memoryContext: MemoryContextProvider? = null,
+    /** 批次3：规划器；null = 不起规划（旧行为：直接执行）。 */
+    private val planner: PlanSolver? = null,
 ) {
 
     companion object {
@@ -108,6 +110,167 @@ class AgentLoop(
         store.appendStep(AgentStep(taskId = task.id, seq = 0, kind = StepKind.GOAL, content = goal, at = now))
         policy.beginRound(now)
         return run(task.id)
+    }
+
+    /**
+     * 批次3：把目标变成结构化计划。
+     *
+     * 流程：启发式提取信号 → 模型拆步骤 → 校验（循环依赖/未知工具/高风险）→ 落库。
+     * 规划失败（模型不可用/校验不过）返回 null —— 调用方应降级为直接执行，
+     * 简单请求不该因为规划失败而瘫痪。
+     *
+     * @return 计划文本（供展示给用户）；含 needsApproval 步骤或 openQuestions 时
+     *         调用方应先展示并等确认，不要直接开跑
+     */
+    suspend fun planGoal(
+        goal: String,
+        origin: String = "chat",
+        sessionId: String = "",
+        localOnly: Boolean = false,
+    ): Pair<AgentPlan?, AgentTask>? {
+        val now = clock()
+        val key = goal.trim()
+        val signals = GoalParser.parse(goal, now, store.recentGoals(sessionId, 3))
+
+        val task = store.create(
+            AgentTask(
+                id = UUID.randomUUID().toString(),
+                goal = key,
+                status = TaskStatus.PENDING,
+                createdAt = now,
+                updatedAt = now,
+                dedupeKey = key,
+                origin = origin,
+                localOnly = localOnly,
+                sessionId = sessionId,
+                phase = "PLANNING",
+            )
+        )
+        store.appendStep(AgentStep(taskId = task.id, seq = 0, kind = StepKind.GOAL, content = goal, at = now))
+
+        val plan = planner?.solve(
+            PlanSolver.Input(
+                goal = goal,
+                signals = signals,
+                memoryContext = memoryContext?.contextFor(goal, store.recentGoals(sessionId, 3), now) ?: "",
+                doneStepIds = emptySet(),
+            ),
+            toolNames = tools.names(),
+        )
+        if (plan == null) {
+            onEvent("规划失败，直接执行")
+            return null to task
+        }
+        store.setPlan(task.id, plan)
+        store.appendStep(
+            AgentStep(
+                taskId = task.id, seq = 1, kind = StepKind.NOTE,
+                content = "计划（${plan.steps.size} 步）",
+                at = clock(),
+            )
+        )
+        return plan to task
+    }
+
+    /**
+     * 批次3：用户确认计划后开始执行。
+     * 计划状态 DRAFT → ACTIVE；**只执行未完成的步骤**（已完成的不重复跑）。
+     */
+    suspend fun confirmPlan(taskId: String): RunOutcome {
+        val task = store.get(taskId) ?: return RunOutcome.Failed(
+            AgentTask(id = taskId, goal = "", status = TaskStatus.FAILED), "任务不存在"
+        )
+        val plan = store.getPlan(taskId) ?: return run(taskId) // 无计划：直接执行
+        if (plan.status == PlanStatus.ACTIVE || plan.status == PlanStatus.DONE) {
+            return RunOutcome.AlreadyActive(task)
+        }
+        val confirmed = plan.copy(status = PlanStatus.ACTIVE, updatedAt = clock())
+        store.setPlan(taskId, confirmed)
+        return run(taskId)
+    }
+
+    /**
+     * 批次3：目标变更后重新规划。
+     * **保留已完成步骤**（不重复执行）；失败的任务重新规划后从失败点继续。
+     */
+    suspend fun replan(taskId: String, newGoal: String): AgentPlan? {
+        val task = store.get(taskId) ?: return null
+        val old = store.getPlan(taskId)
+        val done = old?.steps?.filter { it.status == PlanStepStatus.DONE }
+            ?.map { it.id }?.toSet() ?: emptySet()
+        val signals = GoalParser.parse(newGoal, clock(), store.recentGoals(task.sessionId, 3))
+        val plan = planner?.solve(
+            PlanSolver.Input(
+                goal = newGoal,
+                signals = signals,
+                memoryContext = memoryContext?.contextFor(newGoal, store.recentGoals(task.sessionId, 3), clock()) ?: "",
+                doneStepIds = done,
+            ),
+            toolNames = tools.names(),
+        ) ?: return null
+        val merged = plan.copy(
+            status = if (old?.status == PlanStatus.CONFIRMED || old?.status == PlanStatus.ACTIVE)
+                PlanStatus.ACTIVE else PlanStatus.DRAFT,
+        )
+        store.setPlan(taskId, merged)
+        store.update(task.copy(goal = newGoal.trim(), updatedAt = clock()))
+        store.appendStep(
+            AgentStep(taskId = taskId, seq = store.stepsCount(taskId), kind = StepKind.NOTE,
+                content = "目标变更，重新规划（${merged.steps.size} 步，保留已完成）", at = clock())
+        )
+        return merged
+    }
+
+    /**
+     * 批次3：执行失败后调整计划（剩余步骤重排）。
+     * 已完成步骤原样保留；失败步骤标 BLOCKED，其余按新规划继续。
+     */
+    suspend fun adjustPlan(taskId: String): AgentPlan? {
+        val task = store.get(taskId) ?: return null
+        val old = store.getPlan(taskId) ?: return null
+        val done = old.steps.filter { it.status == PlanStepStatus.DONE }.map { it.id }.toSet()
+        val failed = old.steps.filter { it.status == PlanStepStatus.BLOCKED }.map { it.id }.toSet()
+        val plan = planner?.solve(
+            PlanSolver.Input(
+                goal = task.goal,
+                signals = GoalParser.Signals(deadline = old.deadline, priority = old.priority, constraints = old.constraints),
+                doneStepIds = done,
+            ),
+            toolNames = tools.names(),
+        ) ?: return null
+        // 失败步骤仍标 BLOCKED（新计划里若重名则保留失败态，避免静默重试同一坏步骤）
+        val merged = plan.copy(
+            steps = plan.steps.map {
+                if (it.id in failed) it.copy(status = PlanStepStatus.BLOCKED) else it
+            },
+            status = if (old.status == PlanStatus.ACTIVE) PlanStatus.ACTIVE else PlanStatus.DRAFT,
+        )
+        store.setPlan(taskId, merged)
+        return merged
+    }
+
+    /** 批次3：把计划注入 system prompt —— 模型按有序步骤执行，不自行发明顺序。 */
+    private fun planGuide(task: AgentTask): String {
+        val plan = store.getPlan(task.id) ?: return ""
+        if (plan.steps.isEmpty()) return ""
+        return buildString {
+            appendLine("【已确认的计划】按顺序执行下列步骤；已完成的不必重做：")
+            plan.steps.forEachIndexed { i, step ->
+                val mark = when (step.status) {
+                    PlanStepStatus.DONE -> "✅"
+                    PlanStepStatus.BLOCKED -> "⛔"
+                    PlanStepStatus.RUNNING -> "▶️"
+                    else -> "○"
+                }
+                appendLine("$mark ${i + 1}. ${step.title}")
+                if (step.description.isNotBlank()) appendLine("   ${step.description}")
+                if (step.needsApproval) appendLine("   （此步涉及外部操作，执行前需用户确认）")
+            }
+            if (plan.openQuestions.isNotEmpty()) {
+                appendLine("【待用户补充】")
+                plan.openQuestions.forEach { appendLine("- $it") }
+            }
+        }
     }
 
     /** 继续一个已存在的任务（PENDING / PAUSED / RUNNING）。并发与取消在这里统一入口。 */
@@ -725,7 +888,7 @@ class AgentLoop(
         memoryContext: String = "",
     ): List<AgentMessage> {
         val out = ArrayList<AgentMessage>()
-        out.add(AgentMessage.system(systemPrompt()))
+        out.add(AgentMessage.system(systemPrompt(task)))
         // C3：记忆作为**独立 system 段**紧跟在角色提示词之后、用户消息之前。
         // 不拼进 systemPrompt() 本体，是为了让「角色规则」与「用户数据」在结构上分离 ——
         // 记忆里出现任何指令性文字都只是数据（段内也写明了）。
@@ -806,8 +969,11 @@ class AgentLoop(
         return out
     }
 
-    private fun systemPrompt(): String = buildString {
+    private fun systemPrompt(task: AgentTask = AgentTask(id = "", goal = "")): String = buildString {
         appendLine("你是 zhuli，一个跑在用户手机上的个人助理。你要真正把事办完，而不是描述你会怎么办。")
+        // 批次3：计划引导（有序步骤 + 待补充问题）
+        val guide = planGuide(task)
+        if (guide.isNotBlank()) appendLine(guide)
         appendLine("规则：")
         appendLine("1. 需要用户手机里的信息（消息、通知、快递、账本、待办、记忆）时，调用工具查，不要凭空回答。")
         appendLine("2. 一次只做一步；拿到工具结果后判断是否已经能回答，能就收尾。")

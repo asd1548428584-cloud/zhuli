@@ -67,6 +67,25 @@ class SqlAgentStore(private val db: Db) : AgentStore {
         return n > 0
     }
 
+    override fun getPlan(taskId: String): AgentPlan? {
+        val c = db.readableDatabase.rawQuery(
+            "SELECT ${Db.COL_T_PLAN} FROM ${Db.TABLE_TASK} WHERE ${Db.COL_T_ID}=? LIMIT 1",
+            arrayOf(taskId),
+        )
+        return c.use {
+            if (!it.moveToFirst()) null else PlanJson.decode(it.getString(0))
+        }
+    }
+
+    override fun setPlan(taskId: String, plan: AgentPlan) {
+        db.writableDatabase.update(
+            Db.TABLE_TASK,
+            ContentValues().apply { put(Db.COL_T_PLAN, PlanJson.encode(plan)) },
+            "${Db.COL_T_ID}=?",
+            arrayOf(taskId),
+        )
+    }
+
     override fun appendStep(step: AgentStep): AgentStep {
         val sql = db.writableDatabase
         sql.beginTransaction()

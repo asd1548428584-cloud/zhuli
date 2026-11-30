@@ -1,7 +1,10 @@
 package com.zhuli.bridge
 
 import android.content.Context
+import com.zhuli.agent.AgentPlan
 import com.zhuli.agent.AgentTask
+import com.zhuli.agent.GoalParser
+import com.zhuli.agent.PlanStatus
 import com.zhuli.agent.RunOutcome
 import com.zhuli.agent.TaskStatus
 import com.zhuli.agent.ZhuliAgentRuntime
@@ -123,6 +126,20 @@ object ZhuliAgentChat {
         return if (mentionsApproval) ApprovalParse.Ambiguous else ApprovalParse.NotApproval
     }
 
+    /**
+     * 批次3：本会话里**待确认的计划**任务（DRAFT 状态）。
+     * 只查本会话（严格 sessionId 过滤，与审批隔离同口径）。
+     */
+    private fun findDraftPlanTask(sessionId: String): com.zhuli.agent.AgentTask? {
+        if (sessionId.isBlank()) return null
+        return runCatching {
+            ZhuliAgentRuntime.store.active().firstOrNull {
+                it.origin == "chat" && it.sessionId == sessionId &&
+                    ZhuliAgentRuntime.store.getPlan(it.id)?.status == com.zhuli.agent.PlanStatus.DRAFT
+            }
+        }.getOrNull()
+    }
+
     /** 兼容旧 API：只回答"是不是裁决"，不关心任务号。 */
     fun parseApproval(text: String): Boolean? =
         (parseApprovalStrict(text) as? ApprovalParse.Decided)?.allow
@@ -167,6 +184,23 @@ object ZhuliAgentChat {
         if (parsed is ApprovalParse.NotApproval) return null
 
         ZhuliAgentRuntime.init(context)
+
+        // 批次3：本会话若有**待确认的计划**（DRAFT），「同意」先确认计划而不是批工具。
+        val draftPlan = findDraftPlanTask(sessionId)
+        if (draftPlan != null && (parsed as? ApprovalParse.Decided)?.allow == true) {
+            val outcome = runCatching {
+                ZhuliAgentRuntime.confirmPlan(draftPlan.id)
+            }.onFailure { Log.w("zhuli.chat", "confirmPlan failed", it) }.getOrNull()
+            return when (outcome) {
+                is com.zhuli.agent.RunOutcome.Completed -> Reply(outcome.task.result.ifBlank { "按计划做完了。" }, outcome.task.id)
+                is com.zhuli.agent.RunOutcome.Suspended -> toReply(outcome)
+                is com.zhuli.agent.RunOutcome.AlreadyActive -> Reply(
+                    "同一件事正在处理（任务 ${outcome.task.id.take(8)}），没有重复开。",
+                    outcome.task.id,
+                )
+                else -> Reply("计划已确认，正在执行；细节看任务页。", draftPlan.id)
+            }
+        }
 
         // 没有会话 ID：不知道该批准谁的 —— 明确提示，绝不退回全局查找
         if (sessionId.isBlank()) {
@@ -243,10 +277,65 @@ object ZhuliAgentChat {
     suspend fun tryHandle(context: Context, text: String, sessionId: String = ""): Reply? {
         if (!needsAgent(text)) return null
         ZhuliAgentRuntime.init(context)
+
+        // 批次3：复杂目标先出**结构化计划**给用户确认；简单请求直接执行（不过度规划）。
+        if (planWorthy(text)) {
+            val planned = runCatching {
+                ZhuliAgentRuntime.planGoal(text, origin = "chat", sessionId = sessionId)
+            }.onFailure { Log.w("zhuli.chat", "plan failed", it) }.getOrNull()
+            val plan = planned?.first
+            if (plan != null) {
+                return presentPlan(plan, planned.second, sessionId)
+            }
+            // 规划失败：降级为直接执行（简单请求不该因规划瘫痪）
+        }
+
         val outcome = runCatching { ZhuliAgentRuntime.start(text, origin = "chat", sessionId = sessionId) }
             .onFailure { Log.w("zhuli.chat", "agent start failed", it) }
             .getOrNull() ?: return null
         return toReply(outcome)
+    }
+
+    /**
+     * 批次3：判断是否值得先规划。
+     *
+     * 简单请求（"查一下快递""提醒我缴费"）一步就能做完 —— 直接执行；
+     * 多动作/有期限/要安排类请求才值得先出方案。宁可漏规划（模型按步骤自己走），
+     * 不可对每句话都套审批流程。
+     */
+    private fun planWorthy(text: String): Boolean {
+        if (text.isBlank()) return false
+        // 有明确期限
+        if (GoalParser.parse(text, System.currentTimeMillis()).deadline > 0) return true
+        // 多动作信号："安排/准备/帮我做好/整理/规划/搞定" + 两个以上动作词
+        val actionWords = listOf("安排", "准备", "整理", "规划", "搞定", "做好", "处理", "弄好")
+        val actions = actionWords.count { text.contains(it) }
+        if (actions >= 2) return true
+        // 明确的"先想清楚再动手"请求
+        return text.contains("方案") || text.contains("计划") || text.contains("步骤")
+    }
+
+    /** 批次3：展示计划并等用户确认（含高风险步骤必须确认）。 */
+    private fun presentPlan(plan: AgentPlan, task: com.zhuli.agent.AgentTask, sessionId: String): Reply {
+        return Reply(
+            buildString {
+                appendLine("我拆了一下，这件事可以分 ${plan.steps.size} 步做：")
+                plan.steps.forEachIndexed { i, step ->
+                    appendLine("${i + 1}. ${step.title}")
+                    if (step.description.isNotBlank()) appendLine("   ${step.description}")
+                    if (step.needsApproval) appendLine("   ⚠️ 这步涉及外部操作，我会再做一次确认")
+                }
+                if (plan.openQuestions.isNotEmpty()) {
+                    appendLine("")
+                    appendLine("有几点我还不确定：")
+                    plan.openQuestions.forEach { appendLine("· $it") }
+                }
+                appendLine("")
+                append("回「同意」我就按这个做；要改直接说（比如「第 2 步先别做」）。")
+            },
+            task.id,
+            awaitingApproval = true,
+        )
     }
 
     private fun toReply(outcome: RunOutcome): Reply? = when (outcome) {

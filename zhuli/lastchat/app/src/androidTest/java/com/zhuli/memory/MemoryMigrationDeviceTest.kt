@@ -151,7 +151,7 @@ class MemoryMigrationDeviceTest {
         val db = openDevDb()
         val report = InboxDatabase.lastMigrationReport
 
-        assertEquals(18, userVersion(db))
+        assertEquals(19, userVersion(db))
         assertNotNull(report)
         assertEquals("legacyRows", 9, report!!.legacyRows)
         assertEquals("inserted", 8, report.inserted)
