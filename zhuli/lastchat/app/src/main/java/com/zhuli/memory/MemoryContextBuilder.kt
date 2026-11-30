@@ -132,7 +132,10 @@ object MemoryContextBuilder {
         // 做次级排序（`相关性接近时用户确认优先`，但不会跨越明显的相关性差距）。
         val eligible = hits
             .asSequence()
-            .filter { it.fact.status == FactStatus.ACTIVE }      // 只注当前有效事实
+            // 只注当前有效事实：ACTIVE **且** 世界时间未过期。
+            // validTo=0 表示没有明确结束时间；validTo>0 且已到期的记录即便状态还是
+            // ACTIVE 也不能当当前事实（读层严格过滤，不改历史时间语义）。
+            .filter { it.fact.status == FactStatus.ACTIVE && isTimeValid(it.fact, now) }
             .mapNotNull { h ->
                 sanitize(h.fact)?.let { Picked(h.fact, it, bases[h.fact.id] ?: "", h.score) }
             }
@@ -194,6 +197,14 @@ object MemoryContextBuilder {
         ConfidenceBasis.MODEL_INFERRED.name -> "模型推断"
         else -> "未标注"
     }
+
+    /**
+     * 世界时间有效性：validTo 大于 0 且 now >= validTo 视为已过期。
+     * 注意用的是**世界时间**（事实何时为真），不是记录时间（observedAt）——
+     * 不能因为刚写进来就认为事实还有效。
+     */
+    private fun isTimeValid(fact: Fact, now: Long): Boolean =
+        fact.validTo <= 0L || now < fact.validTo
 
     /**
      * 敏感级别门控 + 脱敏：

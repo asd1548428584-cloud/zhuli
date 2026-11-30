@@ -193,8 +193,16 @@ interface AgentStore {
      */
     fun recentGoals(sessionId: String, limit: Int): List<String> = emptyList()
 
-    /** 同目标、同来源、时间窗内的活跃任务，用于防重复执行。 */
-    fun findActiveByDedupeKey(key: String, since: Long): AgentTask?
+    /**
+     * 同目标、同来源、**同会话**、时间窗内的活跃任务，用于防重复执行。
+     *
+     * C3：会话与来源必须同时匹配 —— 两个不同聊天会话即使发了同一句话，
+     * 也不能复用对方正在跑的任务（否则会串上下文、串审批）。
+     *
+     * @param sessionId 空串表示"没有会话上下文"的调用方（如 brief）：只与同样空会话的
+     *        任务匹配，绝不与任意会话混用。
+     */
+    fun findActiveByDedupeKey(key: String, since: Long, sessionId: String, origin: String): AgentTask?
 
     /** 进程重启后：上次没跑完的都标成 PAUSED（不是 FAILED —— 它还有救）。 */
     fun markOrphansPaused(now: Long): Int
@@ -280,8 +288,15 @@ class InMemoryAgentStore : AgentStore {
     override fun active(): List<AgentTask> = tasks.values.filter { it.active }.sortedByDescending { it.createdAt }
 
     @Synchronized
-    override fun findActiveByDedupeKey(key: String, since: Long): AgentTask? =
-        tasks.values.firstOrNull { it.dedupeKey == key && it.active && it.createdAt >= since }
+    override fun findActiveByDedupeKey(
+        key: String, since: Long, sessionId: String, origin: String,
+    ): AgentTask? = tasks.values.firstOrNull {
+        it.dedupeKey == key &&
+            it.active &&
+            it.createdAt >= since &&
+            it.sessionId == sessionId &&
+            it.origin == origin
+    }
 
     @Synchronized
     override fun markOrphansPaused(now: Long): Int {

@@ -38,6 +38,8 @@ object ZhuliAgentRuntime : KoinComponent {
     private lateinit var _router: ModelRouter
     /** 批次 B：同一个进程只用一个 loop —— 授权、并发锁、取消标志都挂在它上面。 */
     private lateinit var _loop: AgentLoop
+    /** C3：向量源闸门（Gemma 优先、退哈希），与 Agent 工具共用同一实例。 */
+    private lateinit var _embedderGate: com.zhuli.memory.EmbeddingGate
 
     val store: AgentStore get() = _store
     val memory: MemoryRepo get() = _memory
@@ -55,6 +57,7 @@ object ZhuliAgentRuntime : KoinComponent {
             // 统一决定，不再像上一版那样包一层「永远只有 Gemma」的假 provider。
             val semantic = GemmaEmbeddingProvider(liteRtEmbedder, localModelStore)
             val gate = com.zhuli.memory.EmbeddingGate(semantic, com.zhuli.memory.HashEmbeddingProvider())
+            _embedderGate = gate
             com.zhuli.memory.MemoryIndexer.init({ MemoryRepo(db) }, gate)
             _tools = ZhuliAgentTools.build(app, db, _memory, _store) { gate.active() }
             _router = ModelRouter(
@@ -130,6 +133,42 @@ object ZhuliAgentRuntime : KoinComponent {
             .distinct()
         if (extra.isEmpty()) return q
         return (listOf(q) + extra).joinToString(" ")
+    }
+
+    /**
+     * C3：给**普通聊天**链路用的记忆上下文构建（不启动 Agent 任务、不改任务状态）。
+     *
+     * 与 Agent 内注入共用同一套 MemoryContextBuilder 规则（筛选/排序/预算/脱敏/追溯），
+     * 区别只是不经过 AgentLoop。检索失败返回空串 —— 聊天必须能继续。
+     *
+     * @param conversationId 当前会话 ID：用于取**同会话**近期消息做代词/简称扩展，
+     *        绝不拿别的会话的历史。
+     */
+    suspend fun memoryContextFor(context: android.content.Context, query: String, conversationId: String): String {
+        init(context)
+        val now = System.currentTimeMillis()
+        val recent = if (conversationId.isBlank()) emptyList()
+        else runCatching { _store.recentGoals(conversationId, 3) }.getOrDefault(emptyList())
+        val expanded = expandQuery(query, recent)
+        val built = runCatching {
+            com.zhuli.memory.MemoryContextBuilder.build(
+                repo = _memory,
+                query = expanded,
+                now = now,
+                vectorSearch = { q -> _memory.hybridSearch(q, activeEmbedder(), now, 12) },
+                hasRecentContext = recent.any { it.isNotBlank() && it.trim() != query.trim() },
+            )
+        }.getOrNull() ?: return ""
+        runCatching { _memory.touchUsed(built.injectedIds, now) }
+        return built.text
+    }
+
+    /** 当前可用的向量源（Gemma 优先，退哈希）。供 [memoryContextFor] 使用。 */
+    private suspend fun activeEmbedder(): com.zhuli.memory.EmbeddingProvider = _embedderGate.active()
+
+    /** **仅测试**：把单例复位，让每个用例拿到干净的 DB/store（生产路径不调用）。 */
+    fun resetForTest() {
+        initialized = false
     }
 
     /** UI 取用的是同一个实例，不再每次 new 出一个没有授权/并发状态的空壳。 */

@@ -42,9 +42,12 @@ class ZhuliAgentChatTest {
     @Test
     fun `审批语句解析 带任务号也能精确识别`() {
         assertEquals(true, ZhuliAgentChat.parseApproval("允许"))
-        assertEquals(true, ZhuliAgentChat.parseApproval("好"))
+        assertEquals(true, ZhuliAgentChat.parseApproval("同意"))
         assertEquals(false, ZhuliAgentChat.parseApproval("拒绝"))
-        assertEquals(false, ZhuliAgentChat.parseApproval("不用"))
+        assertEquals(false, ZhuliAgentChat.parseApproval("取消"))
+        // C3 P1-2：口语化/含糊的说法不再当成裁决（严格完整匹配）
+        assertEquals(null, ZhuliAgentChat.parseApproval("好"))
+        assertEquals(null, ZhuliAgentChat.parseApproval("不用"))
         assertEquals(true, ZhuliAgentChat.parseApproval("允许 a1b2c3d4"))
         assertEquals(false, ZhuliAgentChat.parseApproval("拒绝 a1b2c3d4"))
         // 长句子不是裁决

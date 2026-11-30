@@ -157,8 +157,8 @@ class AgentStoreSqliteTest {
     fun `去重键在窗口内只认活跃任务`() {
         store.create(task(id = "a").copy(createdAt = 1_000, updatedAt = 1_000))
         store.create(task(id = "b", status = TaskStatus.DONE).copy(createdAt = 1_000, updatedAt = 1_000, dedupeKey = "b"))
-        assertNotNull(store.findActiveByDedupeKey("a", 0))
-        assertNull("已完成的任务不该再挡新任务", store.findActiveByDedupeKey("b", 0))
+        assertNotNull(store.findActiveByDedupeKey("a", 0, "", "chat"))
+        assertNull("已完成的任务不该再挡新任务", store.findActiveByDedupeKey("b", 0, "", "chat"))
     }
 
     @Test

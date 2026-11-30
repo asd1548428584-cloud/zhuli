@@ -53,70 +53,181 @@ object ZhuliAgentChat {
         return DATA_WORDS.any { t.contains(it) } && listOf("哪", "几", "多少", "有没有", "查", "什么").any { t.contains(it) }
     }
 
-    /** 解析「允许 / 拒绝」，不是裁决语句就返回 null。保留给意图判定用。 */
-    fun parseApproval(text: String): Boolean? = parseApprovalToken(text)?.first
-
     /**
-     * 解析「允许 / 拒绝 [任务号前缀]」→ (是否允许, 任务号前缀或 null)。
-     * 允许用户在有多个待确认任务时带上任务号（如「允许 a1b2c3d4」）精确指定。
+     * 审批语句解析结果。
+     *
+     * 严格区分三种情况，避免"句首命中就批准"的越权：
+     * - [Decided]：**完整**的批准/拒绝表达（可带任务号）
+     * - [Ambiguous]：看起来想说审批，但句子里有条件/疑问/转折 → 要求用户重新明确
+     * - [NotApproval]：根本不是审批语句 → 交回普通聊天
      */
-    private fun parseApprovalToken(text: String): Pair<Boolean, String?>? {
-        val t = text.trim().lowercase()
-        if (t.isBlank()) return null
-        val parts = t.split(Regex("\\s+"), limit = 2)
-        val word = parts[0]
-        if (word.length > 8) return null // 长句子交给正常流程，不猜
-        val allow = when {
-            DENY_WORDS.any { word == it || word.startsWith(it) } -> false
-            APPROVE_WORDS.any { word == it || word.startsWith(it) } -> true
-            else -> return null
-        }
-        val prefix = parts.getOrNull(1)?.trim()
-            ?.takeIf { it.matches(Regex("[0-9a-z-]{4,40}")) }
-        return allow to prefix
+    private sealed interface ApprovalParse {
+        data class Decided(val allow: Boolean, val prefix: String?) : ApprovalParse
+        data object Ambiguous : ApprovalParse
+        data object NotApproval : ApprovalParse
     }
 
-    /** 当前所有等待确认的聊天任务（按创建时间倒序）。 */
-    suspend fun pendingApprovals(): List<AgentTask> = runCatching {
+    /** 完整批准表达（必须整句等于其中之一，或用空格接一个任务号）。 */
+    private val ALLOW_EXACT = listOf("允许", "同意", "批准", "确认执行", "允许执行")
+
+    /** 完整拒绝表达。注意「不允许」「不同意」必须单独列出且先于批准判定。 */
+    private val DENY_EXACT = listOf("拒绝", "不同意", "取消", "不允许", "不批准", "不执行")
+
+    /** 出现这些词说明句子带条件/疑问/否定/犹豫 —— 一律不当成裁决。 */
+    private val AMBIGUOUS_MARKERS = listOf(
+        "但", "但是", "不过", "先别", "等等", "再说", "考虑", "再看", "想想", "研究",
+        "吗", "呢", "吧", "？", "?", "如果", "要是", "或者", "还是", "可能", "也许",
+    )
+
+    /**
+     * 严格解析审批语句。
+     *
+     * 规则：整句（去掉句末标点）必须**完全等于**某个批准/拒绝词，或「词 + 空格 + 任务号」。
+     * 任何额外语义（"可以考虑一下"、"确认一下地址"、"我同意这个思路但先别执行"）
+     * 都不能触发批准 —— 那属于讨论，不是指令。
+     */
+    private fun parseApprovalStrict(text: String): ApprovalParse {
+        val raw = text.trim()
+        if (raw.isEmpty()) return ApprovalParse.NotApproval
+        // 句末纯标点可以去掉（"允许。" 等价于 "允许"），但句中的 ？/? 是歧义信号，保留判断
+        val core = raw.trimEnd('.', '。', '!', '！', ',', '，', ' ', '\n', '\r')
+        if (core.isEmpty()) return ApprovalParse.NotApproval
+
+        // 整句歧义信号（问号/条件/犹豫词）→ 即使包含批准词也不算数
+        val ambiguous = AMBIGUOUS_MARKERS.any { core.contains(it) }
+
+        fun exactWord(w: String): Boolean? = when {
+            DENY_EXACT.any { w == it } -> false
+            ALLOW_EXACT.any { w == it } -> true
+            else -> null
+        }
+
+        // 形态 A：整句就是一个词
+        exactWord(core)?.let { return ApprovalParse.Decided(it, null) }
+
+        // 形态 B：词 + 空格 + 任务号（只接受明确的 id 形态）
+        val parts = core.split(Regex("\\s+"), limit = 2)
+        if (parts.size == 2) {
+            val word = parts[0]
+            val prefix = parts[1].trim()
+            val allow = exactWord(word)
+            if (allow != null && prefix.matches(Regex("[0-9a-zA-Z-]{4,40}"))) {
+                return if (ambiguous) ApprovalParse.Ambiguous
+                else ApprovalParse.Decided(allow, prefix)
+            }
+        }
+
+        // 形态 C：含批准/拒绝词但不是完整表达 → 歧义（要求用户重述）
+        val mentionsApproval = (ALLOW_EXACT + DENY_EXACT).any { core.contains(it) } ||
+            core.contains("确认")
+        return if (mentionsApproval) ApprovalParse.Ambiguous else ApprovalParse.NotApproval
+    }
+
+    /** 兼容旧 API：只回答"是不是裁决"，不关心任务号。 */
+    fun parseApproval(text: String): Boolean? =
+        (parseApprovalStrict(text) as? ApprovalParse.Decided)?.allow
+
+    /**
+     * **指定会话**里等待确认的聊天任务（按创建时间倒序）。
+     *
+     * 严格按 sessionId 过滤：聊天里的「允许/拒绝」只在**发起它的那条对话**里生效，
+     * 不能因为任务更新、数量更多或任务号前缀相似就抢到别的会话的任务。
+     * sessionId 为空时返回空表（绝不退回全局查找）。
+     */
+    suspend fun pendingApprovals(sessionId: String): List<AgentTask> {
+        if (sessionId.isBlank()) return emptyList()
+        return runCatching {
+            ZhuliAgentRuntime.store.active()
+                .filter {
+                    it.status == TaskStatus.WAITING_APPROVAL &&
+                        it.origin == "chat" &&
+                        it.sessionId == sessionId
+                }
+                .sortedByDescending { it.createdAt }
+        }.getOrDefault(emptyList())
+    }
+
+    /** 兼容旧调用方：全库最新的一个待确认任务（**只读展示用，不得用于审批**）。 */
+    suspend fun pendingApproval(): AgentTask? = runCatching {
         ZhuliAgentRuntime.store.active()
             .filter { it.status == TaskStatus.WAITING_APPROVAL && it.origin == "chat" }
             .sortedByDescending { it.createdAt }
-    }.getOrDefault(emptyList())
-
-    /** 兼容旧调用方：最新的一个待确认任务。 */
-    suspend fun pendingApproval(): AgentTask? = pendingApprovals().firstOrNull()
+            .firstOrNull()
+    }.getOrNull()
 
     /**
      * 处理「允许 / 拒绝」。
-     * @return null = 这不是裁决语句，调用方继续走正常流程
+     *
+     * @param sessionId 当前聊天会话 —— 只在这个会话自己的待审批任务里选，
+     *        不同会话绝不允许互相审批（越权风险）。
+     * @return null = 这不是裁决语句（或本会话没有待审批任务），调用方继续走正常流程
      */
-    suspend fun handleApproval(context: Context, text: String): Reply? {
-        val (allow, prefix) = parseApprovalToken(text) ?: return null
-        // A 修复：必须先确保 Runtime 初始化，再查询持久化的待审批任务。
-        // 原实现先 pendingApproval() 再 init —— 进程重启后 store 是 lateinit 未初始化，
-        // runCatching 把异常吞成 null，导致重启后的审批永远无法恢复。
+    suspend fun handleApproval(context: Context, text: String, sessionId: String = ""): Reply? {
+        val parsed = parseApprovalStrict(text)
+        if (parsed is ApprovalParse.NotApproval) return null
+
         ZhuliAgentRuntime.init(context)
-        val candidates = pendingApprovals()
-        if (candidates.isEmpty()) return null
-        // B 修复：多个任务同时等待确认时，不能仅凭「最新一个」就无条件执行。
-        // 用户带了任务号就精确定位；没带且多于一个则列出清单要求明确，绝不猜。
-        val task = if (prefix != null) {
-            candidates.firstOrNull { it.id.startsWith(prefix) }
-                ?: return Reply("没找到编号以「$prefix」开头的待确认任务，请核对后重试。", "")
+
+        // 没有会话 ID：不知道该批准谁的 —— 明确提示，绝不退回全局查找
+        if (sessionId.isBlank()) {
+            return Reply(
+                "这句话要在发起审批的那条对话里说才有用。请回到原来的聊天窗口回「允许」或「拒绝」。",
+                "",
+            )
+        }
+
+        val candidates = pendingApprovals(sessionId)
+        if (candidates.isEmpty()) {
+            // 本会话没有待审批任务：不碰任何其它会话的任务，交回普通聊天
+            return null
+        }
+
+        if (parsed is ApprovalParse.Ambiguous) {
+            return Reply(
+                buildString {
+                    appendLine("这句话我不敢当成批准或拒绝（可能带了条件、疑问或别的话题）。")
+                    appendLine("如果确定要执行，请单独回「允许」；不执行请单独回「拒绝」。")
+                    val t = candidates.first()
+                    append("当前在等你确认的是：${t.goal.take(40)}（${t.id.take(8)}）")
+                },
+                candidates.first().id,
+            )
+        }
+
+        val decided = parsed as ApprovalParse.Decided
+        // 多任务时必须明确指定，候选清单**只含本会话**的任务
+        val task = if (decided.prefix != null) {
+            candidates.firstOrNull { it.id.startsWith(decided.prefix) }
+                ?: return Reply("这条对话里没有编号以「${decided.prefix}」开头的待确认任务，请核对后重试。", "")
         } else if (candidates.size == 1) {
             candidates.first()
         } else {
             return Reply(
                 buildString {
-                    appendLine("你有 ${candidates.size} 件事在等我确认，为避免弄错，请回复「允许 <任务号>」或「拒绝 <任务号>」明确指定：")
+                    appendLine("这条对话里有 ${candidates.size} 件事在等我确认，为避免弄错，请回复「允许 <任务号>」或「拒绝 <任务号>」明确指定：")
                     for (t in candidates) appendLine("· ${t.id.take(8)}｜${t.goal.take(40)}")
                 },
                 candidates.first().id,
             )
         }
-        // 把用户当时看到的那条调用指纹一并传下去：参数中途变了就自动失效。
-        val outcome = runCatching { ZhuliAgentRuntime.approve(task.id, allow, task.pendingApproval?.fingerprint) }
-            .onFailure { Log.w("zhuli.chat", "approve failed", it) }
+
+        // 落库前再核一遍（防并发/串任务）：id、会话、来源、状态、指纹、有效期。
+        // 指纹与过期由 approveInternal 再验一次，这里先挡明显不匹配的情况。
+        val fresh = runCatching { ZhuliAgentRuntime.store.get(task.id) }.getOrNull()
+        if (fresh == null ||
+            fresh.sessionId != sessionId ||
+            fresh.origin != "chat" ||
+            fresh.status != TaskStatus.WAITING_APPROVAL
+        ) {
+            return Reply("这条待确认任务的状态已经变了（可能已被处理或取消），请刷新后再试。", task.id)
+        }
+        if (fresh.goal != task.goal) {
+            return Reply("这件事的内容已经变化，请重新确认。", task.id)
+        }
+
+        val outcome = runCatching {
+            ZhuliAgentRuntime.approve(task.id, decided.allow, fresh.pendingApproval?.fingerprint)
+        }.onFailure { Log.w("zhuli.chat", "approve failed", it) }
             .getOrNull() ?: return Reply("这一步没能执行，具体原因在任务页里。", task.id)
         return toReply(outcome)
     }

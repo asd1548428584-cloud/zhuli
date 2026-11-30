@@ -13,6 +13,31 @@ import com.zhuli.core.InboxDatabase as Db
  */
 class SqlAgentStore(private val db: Db) : AgentStore {
 
+    /**
+     * SQLite 是否支持 JSON1（`json_extract`）。
+     *
+     * 真实 Android 8+（SQLite 3.18+）都带 JSON1，可以在 SQL 层按
+     * `pending_call` 信封里的 sessionId 精确过滤；
+     * 但 Robolectric 的 SQLite 垫片可能没编译进 JSON1，此时必须**回退**到
+     * Kotlin 侧解析信封（结果一致，只是多读几行）。探测一次、缓存结果。
+     */
+    private val json1Available: Boolean by lazy {
+        runCatching {
+            db.readableDatabase.rawQuery("SELECT json_extract('{\"a\":1}', '$.a')", null)
+                .use { it.moveToFirst() }
+            true
+        }.getOrDefault(false)
+    }
+
+    /** 回退路径的安全扫描上限：足够覆盖单用户手机的聊天任务量。 */
+    private val fallbackScanCap = 2_000
+
+    /** 从一行 `pending_call` 里取 sessionId（解析失败/老格式一律返回空串）。 */
+    private fun sessionOfEnvelope(raw: String?): String =
+        if (raw.isNullOrBlank()) ""
+        else runCatching { TaskContextCodec.decode(raw, "").sessionId }.getOrNull().orEmpty()
+
+
     override fun create(task: AgentTask): AgentTask {
         val cv = task.cv().apply { put(Db.COL_T_STEPS, 0) }
         db.writableDatabase.insertWithOnConflict(
@@ -95,33 +120,43 @@ class SqlAgentStore(private val db: Db) : AgentStore {
     ).use { c -> if (c.moveToNext()) c.getInt(0) else 0 }
 
     /**
-     * C3：**同一会话**最近几条用户目标（旧→新），供记忆检索识别代词/简称/连续追问。
+     * C3 / P2-1：**同一会话**最近几条用户目标（旧→新）。
      *
-     * 严格按 sessionId 过滤 —— 不同聊天会话的近期消息绝不互相污染。
-     *
-     * 为什么不用 SQL 直接过滤 sessionId：该字段不在独立列里，而是随
-     * `pending_call` 的 [TaskContext] 信封持久化（v16 起）。为避免改表结构，
-     * 这里多取若干候选再解析信封精筛；信封解不出时按"不属于本会话"处理（宁可少用历史，
-     * 也不拿别的会话的消息去解释代词）。
+     * 关键点：过滤发生在 **SQL 层**（`json_extract` 读 TaskContext 信封里的 sessionId），
+     * 不是"先取一批再在内存里筛"—— 否则别的会话任务一多，当前会话的历史就被挤掉了。
+     * 老行（无信封）`$.sessionId` 为 NULL，不会被归到任何会话名下。
      */
     override fun recentGoals(sessionId: String, limit: Int): List<String> {
         if (limit <= 0 || sessionId.isBlank()) return emptyList()
-        val cap = (limit * 8).coerceAtLeast(limit)
+
+        if (json1Available) {
+            // 首选：SQL 层精确过滤（别的会话再多也不影响本会话）
+            return db.readableDatabase.rawQuery(
+                "SELECT ${Db.COL_T_GOAL} FROM ${Db.TABLE_TASK} " +
+                    "WHERE ${Db.COL_T_ORIGIN}='chat' " +
+                    "AND COALESCE(json_extract(${Db.COL_T_PENDING}, '$.sessionId'), '')=? " +
+                    "ORDER BY ${Db.COL_T_CREATED} DESC LIMIT $limit",
+                arrayOf(sessionId),
+            ).use { c ->
+                buildList { while (c.moveToNext()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { add(it) } }
+            }.reversed()
+        }
+
+        // 回退：读足够多的行再解析信封。上限远高于旧实现（原来是 limit*8），
+        // 并用固定上限而非"按 limit 倍数"，避免别的会话任务多时把本会话历史挤掉。
         return db.readableDatabase.rawQuery(
             "SELECT ${Db.COL_T_GOAL}, ${Db.COL_T_PENDING} FROM ${Db.TABLE_TASK} " +
-                "WHERE ${Db.COL_T_ORIGIN}='chat' ORDER BY ${Db.COL_T_CREATED} DESC LIMIT $cap",
+                "WHERE ${Db.COL_T_ORIGIN}='chat' ORDER BY ${Db.COL_T_CREATED} DESC LIMIT $fallbackScanCap",
             null,
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
                     if (size >= limit) break
-                    val goal = c.getString(0)?.takeIf { it.isNotBlank() } ?: continue
-                    val raw = c.getString(1) ?: ""
-                    val sid = runCatching { TaskContextCodec.decode(raw, "").sessionId }
-                        .getOrNull().orEmpty()
-                    if (sid == sessionId) add(goal)
+                    val raw = c.getString(1)
+                    if (sessionOfEnvelope(raw) != sessionId) continue
+                    c.getString(0)?.takeIf { it.isNotBlank() }?.let { add(it) }
                 }
-            }.reversed()   // 旧→新，读起来像对话
+            }.reversed()
         }
     }
 
@@ -134,10 +169,34 @@ class SqlAgentStore(private val db: Db) : AgentStore {
         emptyArray(),
     )
 
-    override fun findActiveByDedupeKey(key: String, since: Long): AgentTask? = first(
-        "${Db.COL_T_DEDUPE}=? AND ${Db.COL_T_CREATED}>=? AND ${Db.COL_T_STATUS} IN ('PENDING','RUNNING','WAITING_APPROVAL','PAUSED','CANCELLING') ORDER BY ${Db.COL_T_CREATED} DESC LIMIT 1",
-        arrayOf(key, since.toString()),
-    )
+    /**
+     * C3：去重必须同时匹配 **dedupeKey + 时间窗 + origin + sessionId**。
+     *
+     * sessionId 不存在独立列里（跟着 `pending_call` 的 TaskContext 信封走），
+     * 这里用 SQLite 的 `json_extract` 在 **SQL 层**过滤 —— 不新增列、不升 DB_VERSION。
+     * 老行（v15 的 ToolCall 数组）`$.sessionId` 为 NULL，自然匹配不上任何会话，
+     * 也就不会被新会话误复用。
+     */
+    override fun findActiveByDedupeKey(
+        key: String, since: Long, sessionId: String, origin: String,
+    ): AgentTask? {
+        if (json1Available) {
+            return first(
+                "${Db.COL_T_DEDUPE}=? AND ${Db.COL_T_CREATED}>=? AND ${Db.COL_T_ORIGIN}=? " +
+                    "AND COALESCE(json_extract(${Db.COL_T_PENDING}, '$.sessionId'), '')=? " +
+                    "AND ${Db.COL_T_STATUS} IN ('PENDING','RUNNING','WAITING_APPROVAL','PAUSED','CANCELLING') " +
+                    "ORDER BY ${Db.COL_T_CREATED} DESC LIMIT 1",
+                arrayOf(key, since.toString(), origin, sessionId),
+            )
+        }
+        // 回退：先按 dedupe+时间+origin+状态收窄（这些都在物理列上），再解析信封比 sessionId。
+        return list(
+            "WHERE ${Db.COL_T_DEDUPE}=? AND ${Db.COL_T_CREATED}>=? AND ${Db.COL_T_ORIGIN}=? " +
+                "AND ${Db.COL_T_STATUS} IN ('PENDING','RUNNING','WAITING_APPROVAL','PAUSED','CANCELLING') " +
+                "ORDER BY ${Db.COL_T_CREATED} DESC LIMIT 50",
+            arrayOf(key, since.toString(), origin),
+        ).firstOrNull { it.sessionId == sessionId }
+    }
 
     override fun markOrphansPaused(now: Long): Int {
         val sql = db.writableDatabase

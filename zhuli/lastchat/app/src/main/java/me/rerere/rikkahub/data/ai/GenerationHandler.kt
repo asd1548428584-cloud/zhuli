@@ -697,13 +697,19 @@ class GenerationHandler(
                     )
                 )
             }
+            // 未命中 Agent 时会落到普通聊天链路：这里补一次轻量记忆检索，
+            // 让普通聊天也能用长期记忆（不启动任务执行器、不重复注入 —— Agent 命中已在
+            // 上面 return，走不到这里）。
             val agentReply = runCatching {
-                com.zhuli.bridge.ZhuliAgentChat.handleApproval(context, userText)
-                    ?: com.zhuli.bridge.ZhuliAgentChat.tryHandle(
-                        context, userText,
-                        // C3：把真实会话 ID 传下去 —— 不同会话的近期消息必须隔离
-                        sessionId = activeConversationId?.toString().orEmpty(),
-                    )
+                // C3：审批与 Agent 都必须绑定**当前会话** —— 不同会话不能互相批准，
+                // 近期历史也不能互相污染。会话 ID 缺失时各自由入口做安全降级。
+                com.zhuli.bridge.ZhuliAgentChat.handleApproval(
+                    context, userText,
+                    sessionId = activeConversationId?.toString().orEmpty(),
+                ) ?: com.zhuli.bridge.ZhuliAgentChat.tryHandle(
+                    context, userText,
+                    sessionId = activeConversationId?.toString().orEmpty(),
+                )
             }.onFailure {
                 com.zhuli.core.ZhuliLog.w("chat.bridge", "zhuli agent bridge failed, fallback to chat", it)
                 Log.w(TAG, "zhuli agent bridge failed, fallback to chat", it)
@@ -720,6 +726,27 @@ class GenerationHandler(
                 return@channelFlow
             }
         }
+        // C3：普通聊天的长期记忆注入。
+        // 只有 zhuli 助手才注入；Agent 命中时已在上面 return，不会重复。
+        // 检索失败/无命中 → 空串，聊天照常进行（记忆是增强，不是前提）。
+        val zhuliMemoryContext: String =
+            if (assistant.name == com.zhuli.bridge.ZhuliPersonaBootstrap.ZHULI_ASSISTANT_NAME) {
+                runCatching {
+                    val lastUserText = messages.lastOrNull { it.role == me.rerere.ai.core.MessageRole.USER }
+                        ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text }
+                        .orEmpty()
+                    if (lastUserText.isBlank()) "" else {
+                        com.zhuli.agent.ZhuliAgentRuntime.memoryContextFor(
+                            context = context,
+                            query = lastUserText,
+                            conversationId = activeConversationId?.toString().orEmpty(),
+                        )
+                    }
+                }.onFailure {
+                    com.zhuli.core.ZhuliLog.w("chat.bridge", "memory context build failed, continue without it", it)
+                }.getOrDefault("")
+            } else ""
+
         // Older app-created skills predate package storage. Materialize their
         // canonical SKILL.md before a workspace starts so resource paths in the
         // prompt always point to a real package.
@@ -798,6 +825,7 @@ class GenerationHandler(
             }
 
             generateInternal(
+                extraSystemContext = zhuliMemoryContext,
                 assistant = assistant,
                 settings = settings,
                 messages = messages,
@@ -1882,11 +1910,25 @@ class GenerationHandler(
         onContextUsage: suspend (ContextUsageBreakdown) -> Unit = {},
         contextUsageSourceKey: Int? = null,
         contextBudgetScale: Double = 1.0,
+        /** C3：普通聊天的长期记忆上下文（作为额外 system 段注入，不写回会话历史）。 */
+        extraSystemContext: String = "",
     ) {
+        // 记忆作为**独立 system 消息**放在会话最前：模型能读到，但不会混进用户原话，
+        // 也不会被 uiMessages 持久化（下面用 original messages）。
+        val effectiveMessages = if (extraSystemContext.isBlank()) {
+            messages
+        } else {
+            listOf(
+                UIMessage(
+                    role = me.rerere.ai.core.MessageRole.SYSTEM,
+                    parts = listOf(UIMessagePart.Text(extraSystemContext)),
+                )
+            ) + messages
+        }
         val buildResult = buildMessages(
             assistant = assistant,
             settings = settings,
-            messages = messages,
+            messages = effectiveMessages,
             model = model,
             tools = tools,
             memories = memories,

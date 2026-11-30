@@ -83,7 +83,9 @@ class AgentLoop(
         val now = clock()
         val key = dedupeKey.ifBlank { goal.trim() }
         if (key.isNotBlank()) {
-            val existing = store.findActiveByDedupeKey(key, now - DEDUPE_WINDOW_MS)
+            val existing = store.findActiveByDedupeKey(
+                key, now - DEDUPE_WINDOW_MS, sessionId = sessionId, origin = origin,
+            )
             if (existing != null) {
                 onEvent("同目标任务已在执行，复用 ${existing.id.take(8)}")
                 return RunOutcome.AlreadyActive(existing)
