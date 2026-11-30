@@ -279,19 +279,20 @@ class MemoryRepo(private val db: Db) {
      * 已失效记忆不能残留在有效召回里（与 C2 的拒绝/删除清理同一口径）。
      * 幂等：没有到期行时返回 0，不会重复触发向量删除。
      */
-    fun expireDue(now: Long): Int {
-        val n = store().expireDue(now)
-        if (n > 0) {
-            // 清掉所有 EXPIRED 行的向量（含历史遗留），保证"过期即不再被语义召回"
-            db.readableDatabase.rawQuery(
-                "SELECT id FROM ${T_MEM_ITEM} WHERE status='EXPIRED'",
-                null,
-            ).use { c ->
-                buildList { while (c.moveToNext()) add(c.getLong(0)) }
-            }.forEach { dropVector(it) }
+    /**
+     * C4-3：自动过期 + 向量清理。
+     *
+     * **B1/P2 修复**：只清**本次实际过期**的 ID 向量 —— 旧实现每次过期都全表扫描
+     * EXPIRED 行，历史一多就是 O(全部过期) 的重复清理。清理按 ID 幂等：失败的行
+     * 留在 zhuli_vec_queue 里由 MemoryIndexer 重试，不会把已过期记忆恢复成有效。
+     */
+    fun expireDue(now: Long): List<Long> {
+        val expired = store().expireDue(now)
+        if (expired.isNotEmpty()) {
+            expired.forEach { dropVector(it) }
             onIndexRequested?.invoke()
         }
-        return n
+        return expired
     }
 
     /** C4-4：一条记忆的完整修订历史（旧→新）。 */

@@ -97,16 +97,17 @@ class MemoryStore(private val db: SQLiteDatabase) {
         now: Long,
     ) {
         if (memoryId <= 0L) return
-        runCatching {
-            d.execSQL(
-                "INSERT INTO $T_MEM_REVISION(memory_id, revision_no, change_kind, before_json, " +
-                    "after_json, reason, source_id, actor, created_at) VALUES(" +
-                    "?, (SELECT COALESCE(MAX(revision_no),0)+1 FROM $T_MEM_REVISION WHERE memory_id=?), " +
-                    "?,?,?,?,?,?,?)",
-                arrayOf<Any?>(memoryId, memoryId, changeKind, before, after, reason, sourceId, actor, now),
-            )
-            d.execSQL("UPDATE $T_MEM_ITEM SET revision = revision + 1 WHERE id=?", arrayOf<Any>(memoryId))
-        }
+        // B1 修复（P1）：**不再吞异常**。所有调用点都在 write{...} 事务内 ——
+        // 这里抛出的异常会让外层事务回滚，主状态变更与历史记录要么一起成功、
+        // 要么一起失败，绝不允许"主操作成功但历史丢失"。写入幂等，失败可安全重试。
+        d.execSQL(
+            "INSERT INTO $T_MEM_REVISION(memory_id, revision_no, change_kind, before_json, " +
+                "after_json, reason, source_id, actor, created_at) VALUES(" +
+                "?, (SELECT COALESCE(MAX(revision_no),0)+1 FROM $T_MEM_REVISION WHERE memory_id=?), " +
+                "?,?,?,?,?,?,?)",
+            arrayOf<Any?>(memoryId, memoryId, changeKind, before, after, reason, sourceId, actor, now),
+        )
+        d.execSQL("UPDATE $T_MEM_ITEM SET revision = revision + 1 WHERE id=?", arrayOf<Any>(memoryId))
     }
 
     /** 关键字段快照（不含原文，避免敏感内容进历史表）。 */
@@ -471,13 +472,18 @@ class MemoryStore(private val db: SQLiteDatabase) {
      *
      * @return 本次实际过期的条数（幂等：重复调用为 0）
      */
-    fun expireDue(now: Long): Int = write { d ->
+    /**
+     * C4-3：把**已有明确有效期且已到期**的 ACTIVE 记忆转为 EXPIRED。
+     * 返回本次实际过期的 ID 列表（调用方只清这些 ID 的向量 —— 不再每次扫描全部
+     * 历史 EXPIRED 行）。幂等：重复调用返回空表。证据/来源/历史全部保留。
+     */
+    fun expireDue(now: Long): List<Long> = write { d ->
         val due = d.rawQuery(
             "SELECT id FROM $T_MEM_ITEM WHERE status='ACTIVE' AND valid_until > 0 AND valid_until <= ? LIMIT 200",
             arrayOf(now.toString()),
         ).use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
 
-        var n = 0
+        val expired = ArrayList<Long>(due.size)
         for (id in due) {
             val item = readItemInternal(d, id) ?: continue
             val rows = d.update(
@@ -496,10 +502,10 @@ class MemoryStore(private val db: SQLiteDatabase) {
                     d, id, "EXPIRE", snapshot(item), snapshot(item, MemoryStatus.EXPIRED),
                     "有效期到（valid_until=${item.validUntil}）", item.sourceId, "system", now,
                 )
-                n++
+                expired.add(id)
             }
         }
-        n
+        expired
     }
 
     /** 按 pre_delete_status 恢复；同 dedupe_key 被占 → AlreadyPresent，同槽单值被占 → 降级 CANDIDATE。 */

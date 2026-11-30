@@ -156,7 +156,7 @@ class MemoryLifecycleTest {
 
         // 到期后跑自动过期
         val n = repo.expireDue(10_000L)
-        assertTrue("应有过期记录（实际 $n）", n >= 1)
+        assertTrue("应有过期记录（实际 ${n.size}）", n.size >= 1)
         // activeOf 只查 ACTIVE —— 过期后必须查不到
         assertTrue("过期后 activeOf 应为空", repo.activeOf("我", "临时住址").isEmpty())
         // 检索层也不该返回
@@ -170,7 +170,7 @@ class MemoryLifecycleTest {
         repo.ingest(listOf(draft("我", "生日", "3 月 5 日")), SourceType.USER, 0, 1_000L)
         // 很久以后再跑过期：没有 valid_until 的不能动
         val n = repo.expireDue(10_000_000_000L)
-        assertEquals("无有效期的事实不得过期", 0, n)
+        assertEquals("无有效期的事实不得过期", 0, n.size)
         assertEquals("仍应 ACTIVE", FactStatus.ACTIVE, repo.activeOf("我", "生日").single().status)
         db.close()
     }
@@ -189,8 +189,8 @@ class MemoryLifecycleTest {
         )
         val first = repo.expireDue(10_000L)
         val second = repo.expireDue(20_000L)
-        assertTrue("首次应过期", first >= 1)
-        assertEquals("重复调用应为 0", 0, second)
+        assertTrue("首次应过期", first.isNotEmpty())
+        assertTrue("重复调用应为空", second.isEmpty())
         db.close()
     }
 
