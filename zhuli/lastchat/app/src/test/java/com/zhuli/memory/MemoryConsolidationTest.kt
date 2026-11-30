@@ -150,19 +150,68 @@ class MemoryConsolidationTest {
 
     // ---------------------------------------------------------------- 6 置信度有界
 
-    @Test fun `重复观察不会无限增加置信度`() = runBlocking {
+    /**
+     * 置信度公式（逐步验证，不是只断言"大于初始/不超上限"）：
+     * confidence = MIN(0.95, baseConf + 0.03 × (独立来源数 − 1))
+     * baseConf=0.60 → 1 来源 0.63 / 2 来源 0.66 / 3 来源 0.69 / 5 来源 0.75
+     */
+    /**
+     * 置信度公式（逐步验证，不是只断言"大于初始/不超上限"）：
+     * confidence = MIN(0.95, baseConf + 0.03 × (独立来源数 − 1))，baseConf=0.60
+     *
+     * 注意：强化来源用 0.9（高置信）——既有规则「低置信不覆盖高置信」
+     * （d.conf + 0.05 < 当前置信 则跳过）会在置信度涨过 0.65 后拦下 0.6 的来源。
+     * 真实场景里"更强的来源印证"本来就该带更高置信度。
+     */
+    @Test fun `置信度按独立来源数精确提升且不重复累计`() = runBlocking {
         val db = openDb()
         val repo = MemoryRepo(db)
+
+        // 首次写入：创建记忆，confidence = 0.60（基础值）
         repo.ingest(listOf(draft("我", "车牌", "浙A12345", 0.6)), SourceType.INBOX, 1, 1_000L)
         val id = repo.activeOf("我", "车牌").single().id
-        // 20 个不同来源反复印证
-        repeat(20) { i ->
-            repo.ingest(listOf(draft("我", "车牌", "浙A12345", 0.6)), SourceType.INBOX, 100L + i, 2_000L + i)
+        assertEquals("首次写入应为基础值 0.60", 0.60, store(db).readItem(id)!!.confidence, 1e-9)
+
+        // +1 独立来源 → 0.63
+        repo.ingest(listOf(draft("我", "车牌", "浙A12345", 0.9)), SourceType.INBOX, 2, 2_000L)
+        assertEquals("2 来源应为 0.63", 0.63, store(db).readItem(id)!!.confidence, 1e-9)
+
+        // +1 → 0.66
+        repo.ingest(listOf(draft("我", "车牌", "浙A12345", 0.9)), SourceType.INBOX, 3, 3_000L)
+        assertEquals("3 来源应为 0.66", 0.66, store(db).readItem(id)!!.confidence, 1e-9)
+
+        // +1 → 0.69
+        repo.ingest(listOf(draft("我", "车牌", "浙A12345", 0.9)), SourceType.INBOX, 4, 4_000L)
+        assertEquals("4 来源应为 0.69", 0.69, store(db).readItem(id)!!.confidence, 1e-9)
+
+        // +1 → 0.72
+        repo.ingest(listOf(draft("我", "车牌", "浙A12345", 0.9)), SourceType.INBOX, 5, 5_000L)
+        assertEquals("5 来源应为 0.72", 0.72, store(db).readItem(id)!!.confidence, 1e-9)
+
+        // 重复观察同一来源：置信度不动（幂等，不重复累计）
+        repeat(5) { i ->
+            repo.ingest(listOf(draft("我", "车牌", "浙A12345", 0.9)), SourceType.INBOX, 1, 10_000L + i)
         }
-        val conf = store(db).readItem(id)!!.confidence
-        assertTrue("置信度应提升（实际 $conf）", conf > 0.6)
-        assertTrue("置信度不得超过 0.95（实际 $conf）", conf <= 0.95 + 1e-9)
-        assertTrue("不得达到 1.0（那是用户确认专属）", conf < 1.0)
+        assertEquals("同源重复观察后应仍为 0.72", 0.72, store(db).readItem(id)!!.confidence, 1e-9)
+
+        // 封顶验证：+8 来源 → 0.72 + 0.24 = 0.96 → 封顶 0.95
+        repeat(8) { i ->
+            repo.ingest(listOf(draft("我", "车牌", "浙A12345", 0.9)), SourceType.INBOX, 100L + i, 20_000L + i)
+        }
+        val capped = store(db).readItem(id)!!.confidence
+        assertEquals("应封顶 0.95", 0.95, capped, 1e-9)
+        db.close()
+    }
+
+    /** 低置信来源不能降低已有高置信。 */
+    @Test fun `低置信来源不能降低已有高置信`() = runBlocking {
+        val db = openDb()
+        val repo = MemoryRepo(db)
+        repo.ingest(listOf(draft("我", "住址", "确认地址", 0.95)), SourceType.USER, 0, 1_000L)
+        val id = repo.activeOf("我", "住址").single().id
+        // 低置信自动抽取同值（会强化，不新增独立来源则不动置信度）
+        repo.ingest(listOf(draft("我", "住址", "确认地址", 0.3)), SourceType.INBOX, 1, 2_000L, activateThreshold = 0.6)
+        assertEquals("高置信不得被打低", 0.95, store(db).readItem(id)!!.confidence, 1e-9)
         db.close()
     }
 

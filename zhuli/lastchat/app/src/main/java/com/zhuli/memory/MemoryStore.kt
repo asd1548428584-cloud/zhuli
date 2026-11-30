@@ -244,7 +244,8 @@ class MemoryStore(private val db: SQLiteDatabase) {
 
             val sourceId = insertSource(d, draft.source, draft.excerpt, rawText, now)
             addEvidence(d, existing, sourceId, EvidenceRole.SUPPORTING, now)
-            refreshReinforced(d, existing, now)
+            // 确实新增了一个独立来源（sameSource=false 分支）→ 置信度 +固定增量
+            refreshReinforced(d, existing, now, gainedNewSource = true)
             // B1：多来源互证时**有界**提升置信度（见 refreshReinforced）
             return InsertResult.Reinforced(existing, independentCount(d, existing))
         }
@@ -735,7 +736,27 @@ class MemoryStore(private val db: SQLiteDatabase) {
      *
      * 这样"多个来源互相印证可以合理提升可信度"成立，又不会"无限累加"。
      */
-    private fun refreshReinforced(d: SQLiteDatabase, itemId: Long, now: Long) {
+    /**
+     * 多来源互证后的派生值刷新。
+     *
+     * **置信度公式（B1 修复：不再重复累加）**：
+     * ```
+     * confidence = MIN(CAP, baseConf + BOOST × (独立来源数 − 1))
+     * ```
+     * 旧实现 `confidence + BOOST × times_reinforced` 是**累加式** —— 每次新来源到达，
+     * 历史增量被反复计算（0.60 → 0.63 → 0.66 → 0.69 → 0.81…），过两三个来源就撞顶。
+     *
+     * 现在改为**每次确实新增一个独立来源时 +固定 BOOST**，数学上等价于上面的公式：
+     * 基础置信度（首次写入时的 confidence）始终作为基准，每来源只贡献一次增量。
+     *
+     * **幂等**：[gainedNewSource]=false（同源重复观察）时 confidence 一个字节不动 ——
+     * 重复执行 refreshReinforced 结果稳定。
+     *
+     * - USER_CONFIRMED 行一律不改（用户点头过的事实不能被自动整合推动）
+     * - 只升不降：低置信抽取不会把已有高置信打下来
+     * - 封顶 0.95，给"用户确认(1.0)"留出唯一高位
+     */
+    private fun refreshReinforced(d: SQLiteDatabase, itemId: Long, now: Long, gainedNewSource: Boolean) {
         d.execSQL(
             "UPDATE $T_MEM_ITEM SET times_reinforced = MAX(0, (" +
                 "SELECT COUNT(DISTINCT s.independent_key) FROM $T_MEM_EVIDENCE e " +
@@ -743,10 +764,10 @@ class MemoryStore(private val db: SQLiteDatabase) {
                 "updated_at=? WHERE id=?",
             arrayOf<Any>(itemId, now, itemId),
         )
+        if (!gainedNewSource) return   // 同源重复观察：计数照记，置信度不动（幂等）
         // 置信度提升只对"非用户确认"的行生效
         d.execSQL(
-            "UPDATE $T_MEM_ITEM SET confidence = MIN($REINFORCE_CAP, MAX(confidence, " +
-                "MIN($REINFORCE_CAP, confidence + $REINFORCE_BOOST * MAX(0, times_reinforced)))) " +
+            "UPDATE $T_MEM_ITEM SET confidence = MIN($REINFORCE_CAP, confidence + $REINFORCE_BOOST) " +
                 "WHERE id=? AND confidence_basis <> 'USER_CONFIRMED'",
             arrayOf<Any>(itemId),
         )
