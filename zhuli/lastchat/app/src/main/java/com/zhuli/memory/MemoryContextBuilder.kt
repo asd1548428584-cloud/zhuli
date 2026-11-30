@@ -107,6 +107,11 @@ object MemoryContextBuilder {
     ): Built {
         if (!needsMemory(query, hasRecentContext)) return Built("", emptyList(), emptyList())
 
+        // C4-3：检索前先做一次自动过期（幂等、只动 valid_until 已到期的 ACTIVE 行）。
+        // 放在这里是因为它是当前上下文的唯一入口 —— 过期状态在注入前修好，
+        // 语义召回也不会再捞到失效事实。失败不影响对话。
+        runCatching { repo.expireDue(now) }
+
         val hits = try {
             val viaVector = vectorSearch?.invoke(query)?.takeIf { it.isNotEmpty() }
             viaVector ?: repo.search(query, now, budget.poolSize)

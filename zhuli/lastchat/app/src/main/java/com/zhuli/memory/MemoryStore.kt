@@ -74,6 +74,46 @@ class MemoryStore(private val db: SQLiteDatabase) {
         }
     }
 
+    // ---------------------------------------------------------------- 修订历史（C4-4）
+
+    /**
+     * 写一条修订记录到 `zhuli_memory_revision`（**此前该表建了却从未写入**）。
+     *
+     * 设计取舍：
+     * - `revision_no` 用「同记忆内 MAX+1」在 SQL 里算，天然与事务一致；
+     * - `before_json`/`after_json` 只存**关键字段**（status/confidence/basis/rev），
+     *   不整行 dump —— 避免把敏感原文反复复制进历史表；
+     * - 历史表只增不改不删：去重、清理、过期都不会碰它。
+     */
+    private fun recordRevision(
+        d: SQLiteDatabase,
+        memoryId: Long,
+        changeKind: String,
+        before: String,
+        after: String,
+        reason: String,
+        sourceId: Long,
+        actor: String,
+        now: Long,
+    ) {
+        if (memoryId <= 0L) return
+        runCatching {
+            d.execSQL(
+                "INSERT INTO $T_MEM_REVISION(memory_id, revision_no, change_kind, before_json, " +
+                    "after_json, reason, source_id, actor, created_at) VALUES(" +
+                    "?, (SELECT COALESCE(MAX(revision_no),0)+1 FROM $T_MEM_REVISION WHERE memory_id=?), " +
+                    "?,?,?,?,?,?,?)",
+                arrayOf<Any?>(memoryId, memoryId, changeKind, before, after, reason, sourceId, actor, now),
+            )
+            d.execSQL("UPDATE $T_MEM_ITEM SET revision = revision + 1 WHERE id=?", arrayOf<Any>(memoryId))
+        }
+    }
+
+    /** 关键字段快照（不含原文，避免敏感内容进历史表）。 */
+    private fun snapshot(item: MemoryItem, status: MemoryStatus = item.status): String =
+        "{\"status\":\"${status.name}\",\"confidence\":${item.confidence}," +
+            "\"basis\":\"${item.confidenceBasis.name}\",\"rev\":${item.revision}}"
+
     // ---------------------------------------------------------------- 公共写入
 
     /**
@@ -302,6 +342,11 @@ class MemoryStore(private val db: SQLiteDatabase) {
                 "VALUES(?,?,'CORRECTS','',?)",
             arrayOf<Any>(newId, id, now),
         )
+        // C4-4：纠错留痕（旧值被新值取代，可追溯）
+        recordRevision(
+            d, id, "CORRECT", snapshot(old), snapshot(old, MemoryStatus.SUPERSEDED),
+            "用户纠正为新值（新记忆 #$newId）", sourceId, "user", now,
+        )
         syncFts(d, id, null)
         syncFts(d, newId, searchText)
         newId
@@ -313,6 +358,10 @@ class MemoryStore(private val db: SQLiteDatabase) {
         d.execSQL(
             "UPDATE $T_MEM_ITEM SET status='SUPERSEDED', superseded_by=?, updated_at=?, invalidated_at=? WHERE id=?",
             arrayOf<Any>(keepId, now, now, dropId),
+        )
+        recordRevision(
+            d, dropId, "SUPERSEDE", snapshot(drop), snapshot(drop, MemoryStatus.SUPERSEDED),
+            "用户裁决保留 #$keepId", drop.sourceId, "user", now,
         )
         d.execSQL(
             "INSERT OR IGNORE INTO $T_MEM_RELATION(from_id,to_id,relation,note,created_at) " +
@@ -346,7 +395,14 @@ class MemoryStore(private val db: SQLiteDatabase) {
             "id=? AND status='CANDIDATE'",
             arrayOf(id.toString()),
         )
-        if (rows > 0) syncFts(d, id, item.searchText)
+        if (rows > 0) {
+            syncFts(d, id, item.searchText)
+            // C4-4：确认留痕（用户点头过这件事，audit 可查）
+            recordRevision(
+                d, id, "CONFIRM", snapshot(item), snapshot(item, MemoryStatus.ACTIVE),
+                "用户确认候选为有效事实", item.sourceId, "user", now,
+            )
+        }
         rows > 0
     }
 
@@ -364,7 +420,13 @@ class MemoryStore(private val db: SQLiteDatabase) {
             "id=? AND status='CANDIDATE'",
             arrayOf(id.toString()),
         )
-        if (rows > 0) syncFts(d, id, null)   // 移出检索索引
+        if (rows > 0) {
+            syncFts(d, id, null)   // 移出检索索引
+            recordRevision(
+                d, id, "REJECT", snapshot(item), snapshot(item, MemoryStatus.REJECTED),
+                "用户拒绝候选", item.sourceId, "user", now,
+            )
+        }
         rows > 0
     }
 
@@ -381,7 +443,54 @@ class MemoryStore(private val db: SQLiteDatabase) {
             arrayOf<Any>(item.status.name, now, now, now, id),
         )
         syncFts(d, id, null)
+        // C4-4：删除留痕（记下删除前状态，restore 时能对上）
+        recordRevision(
+            d, id, "DELETE", snapshot(item), snapshot(item, MemoryStatus.DELETED),
+            "用户删除（原状态 ${item.status.name}）", item.sourceId, "user", now,
+        )
         DeleteResult.Deleted(item.status.name)
+    }
+
+    /**
+     * C4-3：把**已有明确有效期且已到期**的 ACTIVE 记忆转为 EXPIRED。
+     *
+     * 严格边界（不能越界"自动判断"）：
+     * - 只处理 `valid_until > 0` 的行 —— 没有明确结束时间的事实永不自动过期；
+     * - 从不删除、不物理清理，证据/来源/历史全部保留，只是不再作为"当前有效"；
+     * - 不因为"观察时间久"就过期（observed_at 不参与判定）；
+     * - 确认/拒绝/删除过的行不动（状态不是 ACTIVE 就不碰）。
+     *
+     * @return 本次实际过期的条数（幂等：重复调用为 0）
+     */
+    fun expireDue(now: Long): Int = write { d ->
+        val due = d.rawQuery(
+            "SELECT id FROM $T_MEM_ITEM WHERE status='ACTIVE' AND valid_until > 0 AND valid_until <= ? LIMIT 200",
+            arrayOf(now.toString()),
+        ).use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
+
+        var n = 0
+        for (id in due) {
+            val item = readItemInternal(d, id) ?: continue
+            val rows = d.update(
+                T_MEM_ITEM,
+                ContentValues().apply {
+                    put("status", MemoryStatus.EXPIRED.name)
+                    put("invalidated_at", item.validUntil)
+                    put("updated_at", now)
+                },
+                "id=? AND status='ACTIVE'",
+                arrayOf(id.toString()),
+            )
+            if (rows > 0) {
+                syncFts(d, id, null)   // 移出检索索引
+                recordRevision(
+                    d, id, "EXPIRE", snapshot(item), snapshot(item, MemoryStatus.EXPIRED),
+                    "有效期到（valid_until=${item.validUntil}）", item.sourceId, "system", now,
+                )
+                n++
+            }
+        }
+        n
     }
 
     /** 按 pre_delete_status 恢复；同 dedupe_key 被占 → AlreadyPresent，同槽单值被占 → 降级 CANDIDATE。 */

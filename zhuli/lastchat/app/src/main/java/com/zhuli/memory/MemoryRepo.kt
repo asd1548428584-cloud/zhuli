@@ -272,6 +272,65 @@ class MemoryRepo(private val db: Db) {
         runCatching { store().touchUsed(ids, now) }
     }
 
+    /**
+     * C4-3：自动过期 + 向量清理。
+     *
+     * 过期只改状态（ACTIVE → EXPIRED），随后把该记忆的向量与重建队列一并清掉 ——
+     * 已失效记忆不能残留在有效召回里（与 C2 的拒绝/删除清理同一口径）。
+     * 幂等：没有到期行时返回 0，不会重复触发向量删除。
+     */
+    fun expireDue(now: Long): Int {
+        val n = store().expireDue(now)
+        if (n > 0) {
+            // 清掉所有 EXPIRED 行的向量（含历史遗留），保证"过期即不再被语义召回"
+            db.readableDatabase.rawQuery(
+                "SELECT id FROM ${T_MEM_ITEM} WHERE status='EXPIRED'",
+                null,
+            ).use { c ->
+                buildList { while (c.moveToNext()) add(c.getLong(0)) }
+            }.forEach { dropVector(it) }
+            onIndexRequested?.invoke()
+        }
+        return n
+    }
+
+    /** C4-4：一条记忆的完整修订历史（旧→新）。 */
+    fun historyOf(id: Long, limit: Int = 100): List<RevisionRow> {
+        if (limit <= 0) return emptyList()
+        return db.readableDatabase.rawQuery(
+            "SELECT revision_no, change_kind, before_json, after_json, reason, source_id, actor, created_at " +
+                "FROM ${T_MEM_REVISION} WHERE memory_id=? ORDER BY revision_no LIMIT $limit",
+            arrayOf(id.toString()),
+        ).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    add(RevisionRow(
+                        revisionNo = c.getInt(0),
+                        changeKind = c.getString(1) ?: "",
+                        beforeJson = c.getString(2) ?: "",
+                        afterJson = c.getString(3) ?: "",
+                        reason = c.getString(4) ?: "",
+                        sourceId = c.getLong(5),
+                        actor = c.getString(6) ?: "",
+                        createdAt = c.getLong(7),
+                    ))
+                }
+            }
+        }
+    }
+
+    /** 修订记录（UI/审计用）。 */
+    data class RevisionRow(
+        val revisionNo: Int,
+        val changeKind: String,
+        val beforeJson: String,
+        val afterJson: String,
+        val reason: String,
+        val sourceId: Long,
+        val actor: String,
+        val createdAt: Long,
+    )
+
     /** 用户确认一条待确认事实 → ACTIVE，并进入向量索引队列。 */
     fun confirmFact(id: Long, now: Long): Boolean {
         val f = byId(id) ?: return false

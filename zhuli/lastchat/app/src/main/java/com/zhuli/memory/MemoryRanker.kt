@@ -94,7 +94,8 @@ object MemoryRanker {
      */
     fun search(facts: List<Fact>, query: String, now: Long, limit: Int = 8, floor: Double = 0.18): List<FactHit> =
         facts.asSequence()
-            .filter { it.status == FactStatus.ACTIVE }
+            // C4-3：ACTIVE **且** 未过期（validTo=0 表示没有明确结束时间，永不过期）
+            .filter { it.status == FactStatus.ACTIVE && (it.validTo <= 0L || now < it.validTo) }
             .map { score(it, query, now) }
             // 没有任何相关性信号时，时效再新、置信度再高也不该出现 ——
             // 否则问「今天天气」会返回一条取件码，用户会认为记忆系统在瞎答。
