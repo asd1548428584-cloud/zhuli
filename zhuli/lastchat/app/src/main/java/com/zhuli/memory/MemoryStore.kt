@@ -231,11 +231,20 @@ class MemoryStore(private val db: SQLiteDatabase) {
                     "WHERE e.memory_id=? AND s.independent_key=? LIMIT 1",
                 arrayOf(existing.toString(), independentKey),
             ).use { it.moveToFirst() }
-            if (sameSource) return InsertResult.Duplicate(existing)
+            if (sameSource) {
+                // B1 修复：Duplicate **不等于"什么都没发生"**。
+                // 同一条消息被重复抽取/重复扫描是常态，必须把这"又看到一次"记进证据
+                // （seen_count+1 / last_seen_at），否则"出现次数、最近观察时间"永远是 1。
+                // addEvidence 对 (memory_id, source_id) 是幂等 upsert，不会新增行。
+                val seenSourceId = insertSource(d, draft.source, draft.excerpt, rawText, now)
+                addEvidence(d, existing, seenSourceId, EvidenceRole.SUPPORTING, now)
+                return InsertResult.Duplicate(existing)
+            }
 
             val sourceId = insertSource(d, draft.source, draft.excerpt, rawText, now)
             addEvidence(d, existing, sourceId, EvidenceRole.SUPPORTING, now)
             refreshReinforced(d, existing, now)
+            // B1：多来源互证时**有界**提升置信度（见 refreshReinforced）
             return InsertResult.Reinforced(existing, independentCount(d, existing))
         }
 
@@ -708,6 +717,18 @@ class MemoryStore(private val db: SQLiteDatabase) {
     }
 
     /** times_reinforced 是派生值：COUNT(DISTINCT independent_key) - 1。 */
+    /**
+     * 多来源互证后的派生值刷新。
+     *
+     * **B1 有界置信度提升**（规则集中在这一处，别处不要再叠加）：
+     * - 基础置信度取"原值"与"当前证据能支撑的值"的较大者；
+     * - 每多一个**独立来源** +[REINFORCE_BOOST]，但封顶 [REINFORCE_CAP]；
+     * - 用户已确认（basis=USER_CONFIRMED）的行**一律不改置信度** —— 用户点头过的事实
+     *   不能被自动提取的重复观察推着变；
+     * - 只升不降：不会因为某次低置信抽取把已有高置信打下来。
+     *
+     * 这样"多个来源互相印证可以合理提升可信度"成立，又不会"无限累加"。
+     */
     private fun refreshReinforced(d: SQLiteDatabase, itemId: Long, now: Long) {
         d.execSQL(
             "UPDATE $T_MEM_ITEM SET times_reinforced = MAX(0, (" +
@@ -716,6 +737,21 @@ class MemoryStore(private val db: SQLiteDatabase) {
                 "updated_at=? WHERE id=?",
             arrayOf<Any>(itemId, now, itemId),
         )
+        // 置信度提升只对"非用户确认"的行生效
+        d.execSQL(
+            "UPDATE $T_MEM_ITEM SET confidence = MIN($REINFORCE_CAP, MAX(confidence, " +
+                "MIN($REINFORCE_CAP, confidence + $REINFORCE_BOOST * MAX(0, times_reinforced)))) " +
+                "WHERE id=? AND confidence_basis <> 'USER_CONFIRMED'",
+            arrayOf<Any>(itemId),
+        )
+    }
+
+    companion object {
+        /** 每多一个独立来源的置信度增量（保守：3%）。 */
+        private const val REINFORCE_BOOST = 0.03
+
+        /** 自动整合的置信度上限：0.95，给"用户确认(1.0)"留出唯一的高位。 */
+        private const val REINFORCE_CAP = 0.95
     }
 
     private fun independentCount(d: SQLiteDatabase, itemId: Long): Int =
