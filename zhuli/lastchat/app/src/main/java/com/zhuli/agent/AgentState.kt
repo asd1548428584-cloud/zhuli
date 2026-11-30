@@ -235,6 +235,8 @@ interface AgentStore {
 /** 内存实现：单测用，也是 SQLite 不可用时的降级（宁可记不住，也不要崩）。 */
 class InMemoryAgentStore : AgentStore {
     private val tasks = LinkedHashMap<String, AgentTask>()
+    /** 批次3：计划也按任务 id 存（内存替身不能只实现任务不算计划）。 */
+    private val plans = HashMap<String, AgentPlan>()
     private val stepMap = HashMap<String, MutableList<AgentStep>>()
     private val stepId = AtomicLong(0)
     private val execs = LinkedHashMap<String, ToolExecution>()
@@ -257,6 +259,14 @@ class InMemoryAgentStore : AgentStore {
             .sortedBy { it.createdAt }
             .map { it.goal }
             .takeLast(limit)
+    }
+
+    @Synchronized
+    override fun getPlan(taskId: String): AgentPlan? = plans[taskId]
+
+    @Synchronized
+    override fun setPlan(taskId: String, plan: AgentPlan) {
+        if (tasks.containsKey(taskId)) plans[taskId] = plan
     }
 
     @Synchronized

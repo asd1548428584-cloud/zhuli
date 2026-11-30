@@ -113,7 +113,7 @@ class PlanSolverTest {
         val done = plan!!.steps.first { it.title == "查快递" }
         assertEquals(PlanStepStatus.DONE, done.status)
         val todo = plan.steps.first { it.title == "建提醒" }
-        assertEquals(PlanStepStatus.TODO, todo.status)
+        assertEquals(PlanStepStatus.PENDING, todo.status)
     }
 
     @Test fun `模型输出带前后废话也能解析`() = runBlocking {

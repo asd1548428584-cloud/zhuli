@@ -91,53 +91,153 @@ class AgentPlanStoreTest {
         val back = store.getPlan("t4")
         assertNotNull("重启后计划应保留", back)
         assertEquals(3, back!!.steps.size)
-        assertEquals(PlanStepStatus.TODO, back.steps[0].status)
+        assertEquals(PlanStepStatus.PENDING, back.steps[0].status)
     }
 
-    @Test fun `v18 旧库升级后加列且旧数据不丢`() {
-        // 模拟 v18 库（无 plan_json 列）
-        db.writableDatabase.execSQL("CREATE TABLE IF NOT EXISTS zhuli_agent_task (id TEXT PRIMARY KEY, goal TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', pending_call TEXT NOT NULL DEFAULT '', pending_risk TEXT NOT NULL DEFAULT '', dedupe_key TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'manual', step_count INTEGER NOT NULL DEFAULT 0, local_only INTEGER NOT NULL DEFAULT 0)")
-        db.writableDatabase.insert("zhuli_agent_task", null, android.content.ContentValues().apply {
-            put("id", "old1"); put("goal", "旧任务"); put("status", "DONE")
-            put("created_at", 1_000L); put("updated_at", 1_000L)
-        })
-        db.close()
+    /**
+     * 批次3 修复（P2）：**真实 v18 库 → v19** 的升级验证。
+     *
+     * 做法（不能反着来）：
+     * 1. 用原生连接建 **v18 的真实 schema**（v15 任务表 DDL + v16 的 local_only 列），
+     *    写入旧数据，`PRAGMA user_version = 18`；
+     * 2. 关掉，再走生产路径 `InboxDatabase(ctx)` 打开 → 触发 `onUpgrade(18, 19)`；
+     * 3. 断言：版本变 19、plan_json 列被真实加上、旧行逐字段保留、新列可读写、
+     *    重复打开不再重复加列。
+     *
+     * 明确不是"先建 v19 库再声称验证了迁移"。
+     */
+    @Test fun `真实 v18 库升级到 v19 后加列且旧数据完整保留`() {
+        val dbName = "zhuli_inbox.db"
+        // setUp 已用 v19 打开过库：先关再删，才能真的从 v18 起步
+        runCatching { db.close() }
+        ctx.deleteDatabase(dbName)
 
-        // 重开触发 onUpgrade（v18 → v19）
-        db = InboxDatabase(ctx)
-        store = SqlAgentStore(db)
-        val old = store.get("old1")
-        assertNotNull("旧数据必须保留", old)
-        assertEquals("旧任务", old!!.goal)
-        assertNull("旧任务无计划", store.getPlan("old1"))
-
-        store.setPlan("old1", samplePlan())
-        assertNotNull(store.getPlan("old1"))
-        db.close()
-    }
-
-    @Test fun `重复升级不报 duplicate column`() {
-        db.writableDatabase.execSQL(
-            "CREATE TABLE IF NOT EXISTS zhuli_agent_task (" +
-                "id TEXT PRIMARY KEY, goal TEXT NOT NULL, status TEXT NOT NULL, " +
-                "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, " +
-                "finished_at INTEGER NOT NULL DEFAULT 0, result TEXT NOT NULL DEFAULT '', " +
-                "error TEXT NOT NULL DEFAULT '', pending_call TEXT NOT NULL DEFAULT '', " +
-                "pending_risk TEXT NOT NULL DEFAULT '', dedupe_key TEXT NOT NULL DEFAULT '', " +
-                "origin TEXT NOT NULL DEFAULT 'manual', step_count INTEGER NOT NULL DEFAULT 0, " +
-                "local_only INTEGER NOT NULL DEFAULT 0)"
+        // ---- 1) 建 v18 真实 schema（与 v18 生产 DDL 一致：v15 任务表 + v16 local_only）
+        val raw = ctx.openOrCreateDatabase(dbName, Context.MODE_PRIVATE, null)
+        raw.execSQL(V18_TASK_DDL)
+        raw.execSQL(
+            "INSERT INTO zhuli_agent_task(id,goal,status,created_at,updated_at,dedupe_key,origin," +
+                "step_count,local_only,result) VALUES('old1','旧任务A','DONE',1000,1100,'k1','chat',3,1,'完成于昨天')"
         )
-        db.writableDatabase.insert("zhuli_agent_task", null, android.content.ContentValues().apply {
-            put("id", "x1"); put("goal", "g"); put("status", "DONE")
-            put("created_at", 1_000L); put("updated_at", 1_000L)
-        })
+        raw.execSQL(
+            "INSERT INTO zhuli_agent_task(id,goal,status,created_at,updated_at,dedupe_key,origin," +
+                "step_count,local_only) VALUES('old2','旧任务B','FAILED',2000,2100,'k2','brief',0,0)"
+        )
+        assertEquals("前置：升级前必须是 v18", 18, userVersion(raw))
+        assertFalse("前置：v18 不该有 plan_json 列", hasColumn(raw, "zhuli_agent_task", "plan_json"))
+        raw.close()
+
+        // ---- 2) 走生产路径升级
+        db = InboxDatabase(ctx)
+        store = SqlAgentStore(db)
+
+        assertEquals("升级后版本应为 19", 19, userVersion(db.readableDatabase))
+        assertTrue(
+            "plan_json 列应被真实加上",
+            hasColumn(db.readableDatabase, "zhuli_agent_task", "plan_json"),
+        )
+
+        // ---- 3) 旧数据逐字段保留
+        val a = store.get("old1")
+        assertNotNull("旧任务 A 不能丢", a)
+        assertEquals("旧任务A", a!!.goal)
+        assertEquals(TaskStatus.DONE, a.status)
+        assertEquals(1_000L, a.createdAt)
+        assertEquals("k1", a.dedupeKey)
+        assertEquals("chat", a.origin)
+        assertEquals("3", a.stepCount.toString())
+        assertTrue("local_only 必须保留为 true", a.localOnly)
+        assertEquals("完成于昨天", a.result)
+
+        val b = store.get("old2")
+        assertNotNull("旧任务 B 不能丢", b)
+        assertEquals(TaskStatus.FAILED, b.status)
+        assertFalse("local_only 应为 false", b.localOnly)
+
+        // ---- 4) 新列可读写；旧行默认"无计划"
+        assertNull("旧任务升级后应无计划", store.getPlan("old1"))
+        store.setPlan("old1", samplePlan())
+        val back = store.getPlan("old1")
+        assertNotNull("写入后应能读回", back)
+        assertEquals(3, back!!.steps.size)
+
+        // ---- 5) 再开一次：不重复加列、版本稳定
         db.close()
         db = InboxDatabase(ctx)
         store = SqlAgentStore(db)
+        assertEquals(19, userVersion(db.readableDatabase))
+        assertNotNull("重开后计划仍在", store.getPlan("old1"))
+        assertNotNull("重开后旧任务仍在", store.get("old2"))
         db.close()
-        db = InboxDatabase(ctx) // 第二次升级：列已存在，不应炸
+    }
+
+    @Test fun `重复打开旧库不会因重复加列失败`() {
+        val dbName = "zhuli_inbox.db"
+        runCatching { db.close() }
+        ctx.deleteDatabase(dbName)
+        val raw = ctx.openOrCreateDatabase(dbName, Context.MODE_PRIVATE, null)
+        raw.execSQL(V18_TASK_DDL)
+        raw.execSQL(
+            "INSERT INTO zhuli_agent_task(id,goal,status,created_at,updated_at) " +
+                "VALUES('x1','g','DONE',1,1)"
+        )
+        raw.version = 18
+        raw.close()
+
+        // 第一次升级
+        db = InboxDatabase(ctx)
         store = SqlAgentStore(db)
         assertNotNull(store.get("x1"))
+        db.close()
+
+        // 第二次打开：列已存在，onUpgrade 不会再跑，但 onOpen 的自愈也不能炸
+        db = InboxDatabase(ctx)
+        store = SqlAgentStore(db)
+        assertNotNull("二次打开后数据仍在", store.get("x1"))
+        assertEquals(
+            "plan_json 只应有一列",
+            1,
+            db.readableDatabase.rawQuery("PRAGMA table_info(zhuli_agent_task)", null).use { c ->
+                var n = 0
+                while (c.moveToNext()) if (c.getString(1) == "plan_json") n++
+                n
+            },
+        )
+        db.close()
+    }
+
+    // ---------------------------------------------------------------- 迁移夹具
+
+    /** v18 生产 DDL：v15 任务表 + v16 的 local_only 列（v17/v18 没有再加列）。 */
+    private val V18_TASK_DDL = """
+        CREATE TABLE zhuli_agent_task (
+            id TEXT PRIMARY KEY,
+            goal TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            finished_at INTEGER NOT NULL DEFAULT 0,
+            result TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            pending_call TEXT NOT NULL DEFAULT '',
+            pending_risk TEXT NOT NULL DEFAULT '',
+            dedupe_key TEXT NOT NULL DEFAULT '',
+            origin TEXT NOT NULL DEFAULT 'manual',
+            step_count INTEGER NOT NULL DEFAULT 0,
+            local_only INTEGER NOT NULL DEFAULT 0
+        )
+    """.trimIndent()
+
+    private fun userVersion(db: android.database.sqlite.SQLiteDatabase): Int =
+        db.rawQuery("PRAGMA user_version", null).use { if (it.moveToFirst()) it.getInt(0) else -1 }
+
+    private fun hasColumn(
+        db: android.database.sqlite.SQLiteDatabase,
+        table: String,
+        column: String,
+    ): Boolean = db.rawQuery("PRAGMA table_info($table)", null).use { c ->
+        while (c.moveToNext()) if (c.getString(1) == column) return@use true
+        false
     }
 
     @Test fun `计划状态迁移 DRAFT 到 ACTIVE`() {
@@ -154,7 +254,7 @@ class AgentPlanStoreTest {
         val task = store.create(AgentTask(id = "t6", goal = "g"))
         val plan = samplePlan().copy(
             steps = samplePlan().steps.map {
-                it.copy(status = if (it.id == "查天气") PlanStepStatus.DONE else PlanStepStatus.TODO)
+                it.copy(status = if (it.id == "查天气") PlanStepStatus.DONE else PlanStepStatus.PENDING)
             },
         )
         store.setPlan("t6", plan)

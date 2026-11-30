@@ -1,6 +1,7 @@
 package com.zhuli.agent
 
 import com.zhuli.agent.ModelError.Kind
+import com.zhuli.core.ZhuliLog as Log
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
@@ -71,6 +72,9 @@ class AgentLoop(
         /** C3：记忆检索时沿用最近几条同会话用户消息（识别简称/代词/连续追问）。 */
         internal const val MEMORY_HISTORY_GOALS = 3
 
+        /** 批次3：计划自动调整次数上限（失败步骤不能被无限重试）。 */
+        internal const val MAX_PLAN_ADJUST = 2
+
         private val DEGRADABLE = setOf(Kind.NETWORK, Kind.TRANSIENT, Kind.FATAL, Kind.UNAVAILABLE)
     }
 
@@ -112,30 +116,57 @@ class AgentLoop(
         return run(task.id)
     }
 
+    // ------------------------------------------------ 批次3：规划层（修复版）
+
+    /** 规划入口的统一返回。 */
+    sealed class StartOutcome {
+        /** 已生成计划，等用户确认 */
+        data class Planned(val plan: AgentPlan, val task: AgentTask) : StartOutcome()
+        /** 计划有关键缺失信息，必须先问用户；回答前不执行任何工具 */
+        data class NeedsInfo(val plan: AgentPlan, val task: AgentTask) : StartOutcome()
+        /** 未规划 / 规划失败 → 已经直接执行，结果在这里 */
+        data class Ran(val outcome: RunOutcome) : StartOutcome()
+    }
+
     /**
-     * 批次3：把目标变成结构化计划。
+     * 批次3 修复（P1）：**唯一**的"规划 + 执行"入口。
      *
-     * 流程：启发式提取信号 → 模型拆步骤 → 校验（循环依赖/未知工具/高风险）→ 落库。
-     * 规划失败（模型不可用/校验不过）返回 null —— 调用方应降级为直接执行，
-     * 简单请求不该因为规划失败而瘫痪。
+     * 旧实现有两个致命问题：`planGoal` 先建 PENDING 任务，规划失败后调用方再走 `start()`，
+     * 而 `start()` 的去重会把刚建的任务当成"同目标任务已在执行"直接返回 AlreadyActive ——
+     * 任务既没执行也没失败，永远卡在 PENDING。现在：
      *
-     * @return 计划文本（供展示给用户）；含 needsApproval 步骤或 openQuestions 时
-     *         调用方应先展示并等确认，不要直接开跑
+     * - 任务只创建**一次**；规划失败就在这个任务上直接 `run(taskId)`（不再过 start 的去重）；
+     * - 规划成功但有 openQuestions → 计划转 WAITING_INFO，任务停在 PENDING(phase=AWAIT_INFO)，
+     *   用户回答前**不执行任何工具**；
+     * - 规划成功且信息齐 → 计划 DRAFT，交调用方展示确认；
+     * - 去重语义与 [start] 完全一致（dedupeKey + 窗口 + 会话 + 来源）。
+     *
+     * @param wantPlan false = 明确不规划（简单请求），直接执行
      */
-    suspend fun planGoal(
+    suspend fun startWithPlanning(
         goal: String,
         origin: String = "chat",
-        sessionId: String = "",
+        dedupeKey: String = "",
         localOnly: Boolean = false,
-    ): Pair<AgentPlan?, AgentTask>? {
+        sessionId: String = "",
+        wantPlan: Boolean = true,
+    ): StartOutcome {
         val now = clock()
-        val key = goal.trim()
-        val signals = GoalParser.parse(goal, now, store.recentGoals(sessionId, 3))
+        val key = dedupeKey.ifBlank { goal.trim() }
+        if (key.isNotBlank()) {
+            val existing = store.findActiveByDedupeKey(
+                key, now - DEDUPE_WINDOW_MS, sessionId = sessionId, origin = origin,
+            )
+            if (existing != null) {
+                onEvent("同目标任务已在执行，复用 ${existing.id.take(8)}")
+                return StartOutcome.Ran(RunOutcome.AlreadyActive(existing))
+            }
+        }
 
         val task = store.create(
             AgentTask(
                 id = UUID.randomUUID().toString(),
-                goal = key,
+                goal = goal.trim(),
                 status = TaskStatus.PENDING,
                 createdAt = now,
                 updatedAt = now,
@@ -148,126 +179,273 @@ class AgentLoop(
         )
         store.appendStep(AgentStep(taskId = task.id, seq = 0, kind = StepKind.GOAL, content = goal, at = now))
 
-        val plan = planner?.solve(
-            PlanSolver.Input(
-                goal = goal,
-                signals = signals,
-                memoryContext = memoryContext?.contextFor(goal, store.recentGoals(sessionId, 3), now) ?: "",
-                doneStepIds = emptySet(),
-            ),
-            toolNames = tools.names(),
-        )
-        if (plan == null) {
-            onEvent("规划失败，直接执行")
-            return null to task
+        // 不需要规划 / 没有规划器：直接执行这个任务（**不走 start() 的去重**）
+        if (!wantPlan || planner == null) {
+            return StartOutcome.Ran(run(task.id))
         }
-        store.setPlan(task.id, plan)
+
+        val plan = try {
+            planner.solve(
+                PlanSolver.Input(
+                    goal = goal,
+                    signals = GoalParser.parse(goal, now, store.recentGoals(sessionId, 3)),
+                    memoryContext = memoryContext?.contextFor(goal, store.recentGoals(sessionId, 3), now) ?: "",
+                    doneStepIds = emptySet(),
+                ),
+                toolNames = tools.names(),
+            )
+        } catch (e: CancellationException) {
+            // 取消必须冒泡，但绝不能留下"看似在处理"的任务
+            markCancelled(task.id, "规划阶段被取消")
+            throw e
+        } catch (t: Throwable) {
+            onEvent("规划异常（${t.message ?: t.javaClass.simpleName}），直接执行")
+            null
+        }
+
+        if (plan == null) {
+            // P1 修复：降级 = 在**同一个任务**上直接跑，绝不再过 start() 去重
+            store.appendStep(note(task.id, "规划未生成（模型不可用或输出不合法），改为直接执行。"))
+            return StartOutcome.Ran(run(task.id))
+        }
+
+        if (plan.steps.isEmpty()) {
+            store.appendStep(note(task.id, "规划结果为空，改为直接执行。"))
+            return StartOutcome.Ran(run(task.id))
+        }
+
+        val needsInfo = plan.openQuestions.isNotEmpty()
+        val stored = plan.copy(status = if (needsInfo) PlanStatus.WAITING_INFO else PlanStatus.DRAFT)
+        store.setPlan(task.id, stored)
         store.appendStep(
             AgentStep(
-                taskId = task.id, seq = 1, kind = StepKind.NOTE,
-                content = "计划（${plan.steps.size} 步）",
+                taskId = task.id, seq = store.stepsCount(task.id), kind = StepKind.NOTE,
+                content = if (needsInfo) "计划（${stored.steps.size} 步）需要用户补充信息"
+                else "计划（${stored.steps.size} 步）等待用户确认",
                 at = clock(),
             )
         )
-        return plan to task
+        val latest = store.get(task.id) ?: task
+        return if (needsInfo) StartOutcome.NeedsInfo(stored, latest) else StartOutcome.Planned(stored, latest)
     }
 
     /**
-     * 批次3：用户确认计划后开始执行。
-     * 计划状态 DRAFT → ACTIVE；**只执行未完成的步骤**（已完成的不重复跑）。
+     * 批次3：用户确认计划后执行。
+     *
+     * 边界：
+     * - 计划是 WAITING_INFO（还有 openQuestions）时**拒绝执行**，必须先补信息；
+     * - 计划已 REJECTED/CANCELLED/DONE（终态）时不再执行；
+     * - 重复确认幂等：已在跑 → AlreadyActive，已完成 → Completed。
      */
     suspend fun confirmPlan(taskId: String): RunOutcome {
         val task = store.get(taskId) ?: return RunOutcome.Failed(
             AgentTask(id = taskId, goal = "", status = TaskStatus.FAILED), "任务不存在"
         )
         val plan = store.getPlan(taskId) ?: return run(taskId) // 无计划：直接执行
-        if (plan.status == PlanStatus.ACTIVE || plan.status == PlanStatus.DONE) {
-            return RunOutcome.AlreadyActive(task)
+        when {
+            plan.status == PlanStatus.WAITING_INFO -> return RunOutcome.Failed(
+                task, "这个计划还有需要你补充的信息，先回答上面的问题我再做。"
+            )
+            plan.status == PlanStatus.REJECTED -> return RunOutcome.Cancelled(task)
+            plan.status == PlanStatus.CANCELLED -> return RunOutcome.Cancelled(task)
+            plan.status == PlanStatus.DONE -> return RunOutcome.Completed(task)
+            plan.status == PlanStatus.ACTIVE -> return RunOutcome.AlreadyActive(task)
         }
-        val confirmed = plan.copy(status = PlanStatus.ACTIVE, updatedAt = clock())
+        val confirmed = plan.copy(
+            status = PlanStatus.ACTIVE,
+            steps = PlanGate.markReady(plan, clock()).steps,
+            updatedAt = clock(),
+        )
         store.setPlan(taskId, confirmed)
+        store.appendStep(note(taskId, "用户确认了计划，开始执行"))
         return run(taskId)
     }
 
     /**
-     * 批次3：目标变更后重新规划。
-     * **保留已完成步骤**（不重复执行）；失败的任务重新规划后从失败点继续。
+     * 批次3：用户拒绝计划（明确表达"别做/取消"）。
+     * 计划 → REJECTED（终态，不会再出现在待确认队列）；任务 → CANCELLED。
      */
-    suspend fun replan(taskId: String, newGoal: String): AgentPlan? {
+    fun rejectPlan(taskId: String, reason: String = "用户拒绝了这个计划"): AgentTask? {
+        val task = store.get(taskId) ?: return null
+        val plan = store.getPlan(taskId)
+        if (plan != null && !plan.status.terminal) {
+            val now = clock()
+            store.setPlan(
+                taskId,
+                plan.copy(
+                    status = PlanStatus.REJECTED,
+                    rejectReason = reason.take(200),
+                    updatedAt = now,
+                    steps = plan.steps.map {
+                        if (it.status.executable || it.status == PlanStepStatus.RUNNING)
+                            it.copy(status = PlanStepStatus.CANCELLED, at = now) else it
+                    },
+                ),
+            )
+            store.appendStep(note(taskId, "用户拒绝了这个计划：$reason"))
+        }
+        return cancel(taskId, reason)
+    }
+
+    /**
+     * 批次3：用户回答了计划里的开放问题 → 结合回答重新生成计划。
+     *
+     * 回答前计划是 WAITING_INFO 时才有意义；新计划若仍有 openQuestions 就继续等，
+     * 信息齐了就转 DRAFT 等确认。原 goal 保留（不把"用户补充"写进目标文本）。
+     */
+    suspend fun answerQuestions(taskId: String, answer: String): AgentPlan? {
+        val task = store.get(taskId) ?: return null
+        val old = store.getPlan(taskId) ?: return null
+        if (old.status != PlanStatus.WAITING_INFO && old.openQuestions.isEmpty()) return old
+        val mergedGoal = "${task.goal}\n用户补充：${answer.trim()}"
+        val plan = replan(taskId, mergedGoal, keepGoal = task.goal) ?: return null
+        val finalPlan = plan.copy(
+            status = if (plan.openQuestions.isEmpty()) PlanStatus.DRAFT else PlanStatus.WAITING_INFO,
+            updatedAt = clock(),
+        )
+        store.setPlan(taskId, finalPlan)
+        store.appendStep(note(taskId, "已结合用户补充信息更新计划"))
+        return finalPlan
+    }
+
+    /**
+     * 批次3：目标/约束变更后重新规划。
+     *
+     * - **保留已完成步骤**（绝不重复执行已完成的外部操作）；
+     * - 新计划若影响外部安排（needsApproval / 写操作），状态回落 DRAFT —— 必须重新确认，
+     *   不允许静默覆盖用户已经确认过的安排；
+     * - 重新规划失败返回 null，**不动**旧计划（保留可追溯记录）。
+     */
+    suspend fun replan(taskId: String, newGoal: String, keepGoal: String = ""): AgentPlan? {
         val task = store.get(taskId) ?: return null
         val old = store.getPlan(taskId)
-        val done = old?.steps?.filter { it.status == PlanStepStatus.DONE }
-            ?.map { it.id }?.toSet() ?: emptySet()
-        val signals = GoalParser.parse(newGoal, clock(), store.recentGoals(task.sessionId, 3))
+        val done = old?.steps?.filter { it.status == PlanStepStatus.DONE }?.map { it.id }?.toSet() ?: emptySet()
         val plan = planner?.solve(
             PlanSolver.Input(
                 goal = newGoal,
-                signals = signals,
+                signals = GoalParser.parse(newGoal, clock(), store.recentGoals(task.sessionId, 3)),
                 memoryContext = memoryContext?.contextFor(newGoal, store.recentGoals(task.sessionId, 3), clock()) ?: "",
                 doneStepIds = done,
             ),
             toolNames = tools.names(),
-        ) ?: return null
+        ) ?: run {
+            store.appendStep(note(taskId, "重新规划失败（模型不可用或输出不合法），保留原计划"))
+            return null
+        }
+        val wasConfirmed = old?.status == PlanStatus.CONFIRMED || old?.status == PlanStatus.ACTIVE
         val merged = plan.copy(
-            status = if (old?.status == PlanStatus.CONFIRMED || old?.status == PlanStatus.ACTIVE)
-                PlanStatus.ACTIVE else PlanStatus.DRAFT,
+            // 影响外部安排 → 必须重新确认；纯信息类可以沿用旧状态
+            status = when {
+                plan.openQuestions.isNotEmpty() -> PlanStatus.WAITING_INFO
+                wasConfirmed && !PlanGate.touchesExternal(plan) -> PlanStatus.ACTIVE
+                else -> PlanStatus.DRAFT
+            },
+            adjustCount = old?.adjustCount ?: 0,
+            createdAt = old?.createdAt ?: clock(),
+            updatedAt = clock(),
         )
         store.setPlan(taskId, merged)
-        store.update(task.copy(goal = newGoal.trim(), updatedAt = clock()))
+        store.update(task.copy(goal = keepGoal.ifBlank { newGoal.trim() }, updatedAt = clock()))
         store.appendStep(
-            AgentStep(taskId = taskId, seq = store.stepsCount(taskId), kind = StepKind.NOTE,
-                content = "目标变更，重新规划（${merged.steps.size} 步，保留已完成）", at = clock())
+            AgentStep(
+                taskId = taskId, seq = store.stepsCount(taskId), kind = StepKind.NOTE,
+                content = "重新规划（${merged.steps.size} 步，保留已完成 ${done.size} 步）",
+                at = clock(),
+            )
         )
         return merged
     }
 
     /**
      * 批次3：执行失败后调整计划（剩余步骤重排）。
-     * 已完成步骤原样保留；失败步骤标 BLOCKED，其余按新规划继续。
+     *
+     * 保护：`adjustCount` 上限 [MAX_PLAN_ADJUST] —— 失败步骤不能被无限重试；
+     * 已达上限直接返回 null，调用方保持 FAILED 让人决定。
      */
     suspend fun adjustPlan(taskId: String): AgentPlan? {
         val task = store.get(taskId) ?: return null
         val old = store.getPlan(taskId) ?: return null
+        if (old.adjustCount >= MAX_PLAN_ADJUST) {
+            store.appendStep(note(taskId, "计划已自动调整 ${old.adjustCount} 次，不再自动重试；请人工确认。"))
+            return null
+        }
         val done = old.steps.filter { it.status == PlanStepStatus.DONE }.map { it.id }.toSet()
-        val failed = old.steps.filter { it.status == PlanStepStatus.BLOCKED }.map { it.id }.toSet()
+        val bad = old.steps
+            .filter { it.status == PlanStepStatus.BLOCKED || it.status == PlanStepStatus.FAILED }
+            .map { it.id }.toSet()
         val plan = planner?.solve(
             PlanSolver.Input(
                 goal = task.goal,
-                signals = GoalParser.Signals(deadline = old.deadline, priority = old.priority, constraints = old.constraints),
+                signals = PlanGate.signalsOf(old),
                 doneStepIds = done,
             ),
             toolNames = tools.names(),
-        ) ?: return null
-        // 失败步骤仍标 BLOCKED（新计划里若重名则保留失败态，避免静默重试同一坏步骤）
+        ) ?: run {
+            store.appendStep(note(taskId, "调整计划失败（模型不可用），保留失败原因"))
+            return null
+        }
+        // 失败/阻断的步骤原样保留失败态：不静默重试同一步
         val merged = plan.copy(
             steps = plan.steps.map {
-                if (it.id in failed) it.copy(status = PlanStepStatus.BLOCKED) else it
+                if (it.id in bad) it.copy(status = PlanStepStatus.BLOCKED) else it
             },
-            status = if (old.status == PlanStatus.ACTIVE) PlanStatus.ACTIVE else PlanStatus.DRAFT,
+            status = PlanStatus.ACTIVE,
+            adjustCount = old.adjustCount + 1,
+            createdAt = old.createdAt,
+            updatedAt = clock(),
         )
         store.setPlan(taskId, merged)
+        store.appendStep(note(taskId, "已根据失败结果调整计划（第 ${merged.adjustCount} 次）"))
         return merged
     }
 
-    /** 批次3：把计划注入 system prompt —— 模型按有序步骤执行，不自行发明顺序。 */
+    /**
+     * 批次3：任务失败后的计划调整（内部入口）。
+     *
+     * 只处理"有 ACTIVE/ADJUSTING 计划且还有未完成步骤"的情况：
+     * - 调整成功 → 计划回到 ACTIVE，任务状态复位 PAUSED（可继续），
+     *   并把新的剩余步骤告诉用户，避免"失败了但界面还显示在跑"；
+     * - 调整失败/已达上限 → 保持 FAILED，失败原因留在计划和任务里。
+     */
+    private suspend fun maybeAdjustAfterFailure(taskId: String) {
+        val task = store.get(taskId) ?: return
+        if (task.status != TaskStatus.FAILED) return
+        val plan = store.getPlan(taskId) ?: return
+        val hasPending = plan.steps.any { it.status.executable || it.status == PlanStepStatus.RUNNING }
+        if (!hasPending) return
+        val adjusted = adjustPlan(taskId) ?: return
+        val now = clock()
+        store.update(
+            task.copy(status = TaskStatus.PAUSED, error = "", updatedAt = now, finishedAt = 0L, phase = "PLAN_ADJUSTED")
+        )
+        store.appendStep(
+            note(taskId, "已调整计划（第 ${adjusted.adjustCount} 次）：剩余 ${adjusted.steps.count { it.status.executable }} 步待执行")
+        )
+    }
+
+    /** 把计划注入 system prompt —— 模型按有序步骤执行，不自行发明顺序。 */
     private fun planGuide(task: AgentTask): String {
         val plan = store.getPlan(task.id) ?: return ""
         if (plan.steps.isEmpty()) return ""
         return buildString {
-            appendLine("【已确认的计划】按顺序执行下列步骤；已完成的不必重做：")
+            appendLine("【当前计划】按顺序执行下列步骤；已完成的不必重做，未轮到的不要提前做：")
             plan.steps.forEachIndexed { i, step ->
                 val mark = when (step.status) {
                     PlanStepStatus.DONE -> "✅"
                     PlanStepStatus.BLOCKED -> "⛔"
+                    PlanStepStatus.FAILED -> "❌"
+                    PlanStepStatus.CANCELLED -> "⊘"
                     PlanStepStatus.RUNNING -> "▶️"
+                    PlanStepStatus.READY -> "◉"
                     else -> "○"
                 }
                 appendLine("$mark ${i + 1}. ${step.title}")
                 if (step.description.isNotBlank()) appendLine("   ${step.description}")
+                if (step.dependsOn.isNotEmpty()) appendLine("   前置：${step.dependsOn.joinToString("、")}")
                 if (step.needsApproval) appendLine("   （此步涉及外部操作，执行前需用户确认）")
             }
             if (plan.openQuestions.isNotEmpty()) {
-                appendLine("【待用户补充】")
+                appendLine("【待用户补充】（未回答前不要执行需要这些信息的步骤）")
                 plan.openQuestions.forEach { appendLine("- $it") }
             }
         }
@@ -284,7 +462,21 @@ class AgentLoop(
             val guard = async { AgentCoordinator.withLocks(seed.sessionId, taskId) { runInternal(taskId) } }
             AgentCoordinator.register(taskId, guard)
             try {
-                guard.await()
+                val result = guard.await()
+                // 批次3 修复（P1）：执行失败且有计划时，尝试**一次**调整计划；
+                // adjustPlan 内部有 adjustCount 上限，失败步骤不会被无限重试。
+                // 注意：maybeAdjustAfterFailure 是 suspend —— 不能包在 runCatching 的非挂起
+                // lambda 里（那样根本编译不过），这里用显式 try/catch 且取消必须冒泡。
+                if (result is RunOutcome.Failed) {
+                    try {
+                        maybeAdjustAfterFailure(taskId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        Log.w("zhuli.agent.plan", "adjust after failure failed", t)
+                    }
+                }
+                result
             } catch (e: CancellationException) {
                 // 用户取消会让工具协程抛 CancellationException；不能把它当失败，也不能吞成成功。
                 markCancelled(taskId, "用户取消（执行中的工具已被要求停止）")
@@ -302,6 +494,24 @@ class AgentLoop(
         if (task.status == TaskStatus.CANCELLED) return RunOutcome.Cancelled(task)
         if (task.status.terminal) return RunOutcome.Completed(task)
         if (AgentCoordinator.isCancelRequested(taskId)) return cancelled(taskId)
+
+        // 批次3 修复（P1）：**计划未经确认不得执行任何工具**。
+        // 这条守卫挡住三类绕过：任务页直接点「继续」、进程重启后自动恢复、以及任何
+        // 直接调用 run(taskId) 的入口 —— 只有 confirmPlan 会把计划推进到 ACTIVE。
+        store.getPlan(taskId)?.let { pl ->
+            when (pl.status) {
+                PlanStatus.DRAFT -> {
+                    store.appendStep(note(taskId, "计划还没确认，先确认再执行（未执行任何操作）"))
+                    return RunOutcome.Paused(task, "计划待确认")
+                }
+                PlanStatus.WAITING_INFO -> {
+                    store.appendStep(note(taskId, "计划还有待补充的信息，先回答再执行（未执行任何操作）"))
+                    return RunOutcome.Failed(task, "计划还有需要你补充的信息，先回答上面的问题我再做。")
+                }
+                PlanStatus.REJECTED, PlanStatus.CANCELLED -> return RunOutcome.Cancelled(task)
+                else -> Unit
+            }
+        }
 
         if (task.status == TaskStatus.WAITING_APPROVAL) {
             val approval = task.pendingApproval
@@ -336,6 +546,15 @@ class AgentLoop(
         }
         if (!policy.roundActive(started)) policy.beginRound(started)
         task = move(task, TaskStatus.RUNNING)
+        // 批次3：恢复任务时先修计划步骤 —— 上次异常退出残留的 RUNNING 回落 READY
+        // （RUNNING 绝不等于成功），依赖关系重新按真实状态复算，不把未完成前置当已完成。
+        runCatching {
+            store.getPlan(taskId)?.let { pl ->
+                val fixed = PlanGate.recoverRunning(pl, clock())
+                val gated = PlanGate.cascadeBlocked(PlanGate.markReady(fixed, clock()), clock())
+                if (gated != pl) store.setPlan(taskId, gated)
+            }
+        }.onFailure { Log.w("zhuli.agent.plan", "plan recover failed", it) }
         return resumeRun(task, taskId, started)
     }
 
@@ -408,6 +627,13 @@ class AgentLoop(
                     pendingCall = null, pendingApproval = null, pendingRisk = "", phase = "FINISH",
                 )
                 store.update(done)
+                // 批次3：任务完成 → 计划同步 DONE（不落库的计划状态等于没同步）
+                runCatching {
+                    store.getPlan(taskId)?.let { pl ->
+                        val synced = PlanGate.syncWithTask(pl, TaskStatus.DONE, clock())
+                        if (synced != pl) store.setPlan(taskId, synced)
+                    }
+                }.onFailure { Log.w("zhuli.agent.plan", "plan sync DONE failed", it) }
                 onEvent("任务完成 ${taskId.take(8)}")
                 AgentCoordinator.finish(taskId)
                 return RunOutcome.Completed(done)
@@ -418,10 +644,39 @@ class AgentLoop(
             if (calls.size > MAX_CALLS_PER_TURN) {
                 store.appendStep(note(taskId, "模型一次给了 ${calls.size} 个调用，本轮只执行前 $MAX_CALLS_PER_TURN 个，其余记为未执行。"))
             }
+            // ---- 批次3：计划门禁（**程序层强制**，不依赖提示词） ----
+            // 1) 依赖已满足的步骤标 READY 并落库；
+            // 2) 本轮想调、但属于"前置未完成/已失败/已完成/已取消"步骤的工具 → 一律不执行；
+            // 3) 取当前可执行步骤标 RUNNING（一次回合只推进一个步骤）。
+            var violations: Map<String, String> = emptyMap()
+            var turnStep: PlanStep? = null
+            val planForTurn = store.getPlan(taskId)
+            if (planForTurn != null && planForTurn.status.runnable && planForTurn.steps.isNotEmpty()) {
+                val ready = PlanGate.markReady(planForTurn, clock())
+                if (ready != planForTurn) store.setPlan(taskId, ready)
+                violations = PlanGate.violatingCalls(ready, calls)
+                for (c in calls) {
+                    val why = violations[c.id] ?: continue
+                    store.appendStep(toolStep(taskId, c, ToolResult.fail("计划依赖未满足：$why"), 0))
+                    store.appendStep(note(taskId, "已按计划阻断 ${c.name}：$why"))
+                }
+                val next = PlanGate.currentStep(ready, calls)
+                if (next != null) {
+                    store.setPlan(taskId, PlanGate.startStep(ready, next.id, clock()))
+                    turnStep = next
+                }
+            }
+
+            var turnFailed = false
             for ((index, call) in calls.withIndex()) {
                 val remaining = calls.drop(index + 1)
                 if (index >= MAX_CALLS_PER_TURN) {
                     store.appendStep(toolStep(taskId, call, ToolResult.fail("本轮调用数超限，未执行"), 0))
+                    turnFailed = true
+                    continue
+                }
+                if (violations.containsKey(call.id)) {
+                    turnFailed = true   // 已记账，不执行
                     continue
                 }
                 when (val r = processCall(current, call, remaining)) {
@@ -430,8 +685,26 @@ class AgentLoop(
                     is CallResult.Continue -> Unit
                 }
                 current = store.get(taskId) ?: current
+                if (store.steps(taskId).lastOrNull()?.ok == false) turnFailed = true
                 val stoppedByCall = checkStop(current, taskId, started)
                 if (stoppedByCall != null) return stoppedByCall
+            }
+
+            // ---- 批次3：步骤状态与实际执行结果同步（一次回合 = 一次步骤尝试） ----
+            val step = turnStep
+            if (step != null) {
+                runCatching {
+                    val pl = store.getPlan(taskId)
+                    if (pl != null) {
+                        val now2 = clock()
+                        val updated = if (turnFailed) {
+                            PlanGate.failStep(pl, step.id, "这一步执行失败（见上面对应工具的结果）", now2)
+                        } else {
+                            PlanGate.completeStep(pl, step.id, "已完成", now2)
+                        }
+                        store.setPlan(taskId, updated)
+                    }
+                }.onFailure { Log.w("zhuli.agent.plan", "step status sync failed", it) }
             }
         }
     }
@@ -633,7 +906,16 @@ class AgentLoop(
         )
         store.update(updated)
         store.appendStep(note(taskId, reason))
-        if (target == TaskStatus.CANCELLED) AgentCoordinator.finish(taskId)
+        if (target == TaskStatus.CANCELLED) {
+            runCatching {
+                store.getPlan(taskId)?.let { pl ->
+                    if (!pl.status.terminal) {
+                        store.setPlan(taskId, PlanGate.syncWithTask(pl, TaskStatus.CANCELLED, clock()))
+                    }
+                }
+            }.onFailure { Log.w("zhuli.agent.plan", "plan sync cancel failed", it) }
+            AgentCoordinator.finish(taskId)
+        }
         return updated
     }
 
@@ -689,6 +971,14 @@ class AgentLoop(
         )
         store.update(out)
         store.appendStep(note(taskId, reason))
+        // 批次3：取消 → 计划不能还显示 ACTIVE；未完成步骤统一 CANCELLED
+        runCatching {
+            store.getPlan(taskId)?.let { pl ->
+                if (!pl.status.terminal) {
+                    store.setPlan(taskId, PlanGate.syncWithTask(pl, TaskStatus.CANCELLED, clock()))
+                }
+            }
+        }.onFailure { Log.w("zhuli.agent.plan", "plan sync CANCELLED failed", it) }
         AgentCoordinator.finish(taskId)
         return out
     }
@@ -836,6 +1126,12 @@ class AgentLoop(
                 content = message, ok = false, at = clock(),
             )
         )
+        // 批次3：失败 → 计划保留失败原因，RUNNING 步骤标 FAILED，下游 BLOCKED
+        runCatching {
+            store.getPlan(task.id)?.let { pl ->
+                store.setPlan(task.id, PlanGate.syncWithTask(pl, TaskStatus.FAILED, clock(), message))
+            }
+        }.onFailure { Log.w("zhuli.agent.plan", "plan sync FAILED failed", it) }
         AgentCoordinator.finish(task.id)
         onEvent("任务失败 ${task.id.take(8)}：$message")
         return RunOutcome.Failed(failed, message)

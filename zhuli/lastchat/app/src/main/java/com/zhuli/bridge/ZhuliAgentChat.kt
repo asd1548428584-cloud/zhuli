@@ -130,14 +130,40 @@ object ZhuliAgentChat {
      * 批次3：本会话里**待确认的计划**任务（DRAFT 状态）。
      * 只查本会话（严格 sessionId 过滤，与审批隔离同口径）。
      */
-    private fun findDraftPlanTask(sessionId: String): com.zhuli.agent.AgentTask? {
+    /**
+     * 批次3：本会话里处于指定计划状态的任务。
+     * 严格按 sessionId 过滤（与审批隔离同口径），**绝不跨会话**取计划。
+     */
+    private fun findPlanTask(sessionId: String, wanted: PlanStatus): AgentTask? {
         if (sessionId.isBlank()) return null
         return runCatching {
             ZhuliAgentRuntime.store.active().firstOrNull {
                 it.origin == "chat" && it.sessionId == sessionId &&
-                    ZhuliAgentRuntime.store.getPlan(it.id)?.status == com.zhuli.agent.PlanStatus.DRAFT
+                    ZhuliAgentRuntime.store.getPlan(it.id)?.status == wanted
             }
         }.getOrNull()
+    }
+
+    /**
+     * 本会话里**等用户确认**的计划任务（只认 DRAFT）。
+     *
+     * 刻意**不**包含 ACTIVE：计划已在执行时，「允许」是给**工具审批**用的，
+     * 把 ACTIVE 计划也算进来会把工具审批吃掉（返回 AlreadyActive 而不是真的批准工具）。
+     */
+    private fun findPlanToConfirm(sessionId: String): AgentTask? = findPlanTask(sessionId, PlanStatus.DRAFT)
+
+    /** 本会话里可以被"拒绝"的计划任务：等确认或等补充信息。 */
+    private fun findPlanToReject(sessionId: String): AgentTask? =
+        findPlanTask(sessionId, PlanStatus.DRAFT) ?: findPlanTask(sessionId, PlanStatus.WAITING_INFO)
+
+    /** 本会话里是否有工具在等审批（有的话「允许/拒绝」必须优先给工具）。 */
+    private fun hasPendingToolApproval(sessionId: String): Boolean {
+        if (sessionId.isBlank()) return false
+        return runCatching {
+            ZhuliAgentRuntime.store.active().any {
+                it.origin == "chat" && it.sessionId == sessionId && it.status == TaskStatus.WAITING_APPROVAL
+            }
+        }.getOrDefault(false)
     }
 
     /** 兼容旧 API：只回答"是不是裁决"，不关心任务号。 */
@@ -185,20 +211,39 @@ object ZhuliAgentChat {
 
         ZhuliAgentRuntime.init(context)
 
-        // 批次3：本会话若有**待确认的计划**（DRAFT），「同意」先确认计划而不是批工具。
-        val draftPlan = findDraftPlanTask(sessionId)
-        if (draftPlan != null && (parsed as? ApprovalParse.Decided)?.allow == true) {
-            val outcome = runCatching {
-                ZhuliAgentRuntime.confirmPlan(draftPlan.id)
-            }.onFailure { Log.w("zhuli.chat", "confirmPlan failed", it) }.getOrNull()
-            return when (outcome) {
-                is com.zhuli.agent.RunOutcome.Completed -> Reply(outcome.task.result.ifBlank { "按计划做完了。" }, outcome.task.id)
-                is com.zhuli.agent.RunOutcome.Suspended -> toReply(outcome)
-                is com.zhuli.agent.RunOutcome.AlreadyActive -> Reply(
-                    "同一件事正在处理（任务 ${outcome.task.id.take(8)}），没有重复开。",
-                    outcome.task.id,
-                )
-                else -> Reply("计划已确认，正在执行；细节看任务页。", draftPlan.id)
+        // 批次3 修复（P1）：本会话的**计划**裁决闭环。
+        // 同意 → 确认计划并执行（计划 WAITING_INFO 时拒绝执行，必须先补信息）；
+        // 拒绝 → 计划转 REJECTED、任务取消，不再出现在待确认队列。
+        val decidedNow = parsed as? ApprovalParse.Decided
+        // 工具审批优先：本会话有工具在等确认时，「允许/拒绝」是给工具的，
+        // 不能被计划确认抢走（否则写操作永远批不下来）。
+        if (decidedNow != null && !hasPendingToolApproval(sessionId)) {
+            val planTask = if (decidedNow.allow) findPlanToConfirm(sessionId) else findPlanToReject(sessionId)
+            if (planTask != null) {
+                if (!decidedNow.allow) {
+                    runCatching { ZhuliAgentRuntime.rejectPlan(planTask.id, "用户拒绝了这个计划") }
+                        .onFailure { Log.w("zhuli.chat", "rejectPlan failed", it) }
+                    return Reply("好，这个计划我不做了。需要重新安排随时说。", planTask.id)
+                }
+                val outcome = runCatching { ZhuliAgentRuntime.confirmPlan(planTask.id) }
+                    .onFailure { Log.w("zhuli.chat", "confirmPlan failed", it) }
+                    .getOrNull()
+                return when (outcome) {
+                    is RunOutcome.Completed -> Reply(
+                        outcome.task.result.ifBlank { "按计划做完了。" }, outcome.task.id,
+                    )
+                    is RunOutcome.Suspended -> toReply(outcome)
+                    is RunOutcome.Cancelled -> Reply("这个计划已经终止了，没有执行。", planTask.id)
+                    is RunOutcome.AlreadyActive -> Reply(
+                        "同一件事正在处理（任务 ${outcome.task.id.take(8)}），没有重复开。",
+                        outcome.task.id,
+                    )
+                    is RunOutcome.Failed -> Reply(
+                        outcome.error.ifBlank { "计划没能执行。" }, planTask.id,
+                    )
+                    null -> Reply("计划确认时出了点问题，稍后到任务页重试。", planTask.id)
+                    else -> Reply("计划已确认，正在执行；细节看任务页。", planTask.id)
+                }
             }
         }
 
@@ -275,25 +320,72 @@ object ZhuliAgentChat {
      * @return null = 不该由 Agent 处理（或 Agent 失败），调用方退回普通聊天
      */
     suspend fun tryHandle(context: Context, text: String, sessionId: String = ""): Reply? {
-        if (!needsAgent(text)) return null
         ZhuliAgentRuntime.init(context)
 
-        // 批次3：复杂目标先出**结构化计划**给用户确认；简单请求直接执行（不过度规划）。
-        if (planWorthy(text)) {
-            val planned = runCatching {
-                ZhuliAgentRuntime.planGoal(text, origin = "chat", sessionId = sessionId)
-            }.onFailure { Log.w("zhuli.chat", "plan failed", it) }.getOrNull()
-            val plan = planned?.first
-            if (plan != null) {
-                return presentPlan(plan, planned.second, sessionId)
+        // 批次3 修复（P1）：本会话若有 WAITING_INFO 的计划，这条消息先当作「补充信息」。
+        // 必须在 needsAgent 之前判断 —— 用户回答常常就是"三天""在朝阳"这种短句，
+        // 过不了 needsAgent 的关键词门，会把计划永远卡在待补充状态。
+        if (sessionId.isNotBlank()) {
+            val waiting = findPlanTask(sessionId, PlanStatus.WAITING_INFO)
+            if (waiting != null) {
+                val updated = runCatching { ZhuliAgentRuntime.answerQuestions(waiting.id, text) }
+                    .onFailure { Log.w("zhuli.chat", "answerQuestions failed", it) }
+                    .getOrNull()
+                if (updated != null) {
+                    return presentPlan(updated, waiting, sessionId)
+                }
             }
-            // 规划失败：降级为直接执行（简单请求不该因规划瘫痪）
         }
 
-        val outcome = runCatching { ZhuliAgentRuntime.start(text, origin = "chat", sessionId = sessionId) }
-            .onFailure { Log.w("zhuli.chat", "agent start failed", it) }
-            .getOrNull() ?: return null
-        return toReply(outcome)
+        // 批次3 修复（P1）：本会话有计划正在执行，用户这句话像是"改主意"（换时间/地点/
+        // 预算/别做这一步）→ 重新规划，而不是另开一个新任务。
+        // 重新规划会保留已完成步骤；影响外部安排时计划回落 DRAFT，必须重新确认。
+        if (sessionId.isNotBlank() && looksLikePlanChange(text)) {
+            val running = findPlanTask(sessionId, PlanStatus.ACTIVE)
+            if (running != null) {
+                val updated = runCatching { ZhuliAgentRuntime.replan(running.id, text) }
+                    .onFailure { Log.w("zhuli.chat", "replan failed", it) }
+                    .getOrNull()
+                if (updated != null) {
+                    return presentPlan(updated, running, sessionId)
+                }
+            }
+        }
+
+        if (!needsAgent(text)) return null
+
+        // 批次3：复杂的多步目标先出结构化计划；简单请求直接执行（不过度规划）。
+        val outcome = runCatching {
+            ZhuliAgentRuntime.startWithPlanning(
+                text,
+                origin = "chat",
+                sessionId = sessionId,
+                wantPlan = planWorthy(text),
+            )
+        }.onFailure { Log.w("zhuli.chat", "agent startWithPlanning failed", it) }.getOrNull()
+            ?: return null
+
+        return when (outcome) {
+            is com.zhuli.agent.AgentLoop.StartOutcome.Planned ->
+                presentPlan(outcome.plan, outcome.task, sessionId)
+            is com.zhuli.agent.AgentLoop.StartOutcome.NeedsInfo ->
+                presentPlan(outcome.plan, outcome.task, sessionId)
+            is com.zhuli.agent.AgentLoop.StartOutcome.Ran -> toReply(outcome.outcome)
+        }
+    }
+
+    /**
+     * 批次3：这句话是不是在改计划（而不是一个新目标）。
+     *
+     * 只在**短句 + 明确修改词**时才认定，避免把"帮我重新整理一下房间"这种新目标
+     * 误判成改计划。
+     */
+    private fun looksLikePlanChange(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty() || t.length > 40) return false
+        val words = listOf("改成", "换成", "改到", "推迟", "提前", "别做", "不要做", "先别",
+            "取消这步", "调整", "改一下", "换个", "晚一点", "早一点")
+        return words.any { t.contains(it) }
     }
 
     /**
@@ -315,23 +407,43 @@ object ZhuliAgentChat {
         return text.contains("方案") || text.contains("计划") || text.contains("步骤")
     }
 
-    /** 批次3：展示计划并等用户确认（含高风险步骤必须确认）。 */
-    private fun presentPlan(plan: AgentPlan, task: com.zhuli.agent.AgentTask, sessionId: String): Reply {
+    /**
+     * 批次3：展示计划。
+     *
+     * - [PlanStatus.WAITING_INFO]：只问关键缺失信息，**不提供执行选项**（用户没回答前不能开跑）；
+     * - 其余（DRAFT）：列出步骤 + 高风险标记，明确要求确认；用户沉默不算同意。
+     */
+    private fun presentPlan(plan: AgentPlan, task: AgentTask, sessionId: String): Reply {
+        val waitingInfo = plan.status == PlanStatus.WAITING_INFO || plan.openQuestions.isNotEmpty()
         return Reply(
             buildString {
-                appendLine("我拆了一下，这件事可以分 ${plan.steps.size} 步做：")
-                plan.steps.forEachIndexed { i, step ->
-                    appendLine("${i + 1}. ${step.title}")
-                    if (step.description.isNotBlank()) appendLine("   ${step.description}")
-                    if (step.needsApproval) appendLine("   ⚠️ 这步涉及外部操作，我会再做一次确认")
-                }
-                if (plan.openQuestions.isNotEmpty()) {
-                    appendLine("")
-                    appendLine("有几点我还不确定：")
+                if (waitingInfo) {
+                    appendLine("这件事我需要先确认几点，才能给你可行的安排：")
                     plan.openQuestions.forEach { appendLine("· $it") }
+                    appendLine("")
+                    if (plan.steps.isNotEmpty()) {
+                        appendLine("我先草拟了 ${plan.steps.size} 步：")
+                        plan.steps.forEachIndexed { i, step ->
+                            appendLine("${i + 1}. ${step.title}")
+                        }
+                        appendLine("")
+                    }
+                    append("你把这些告诉我，我再整理成可执行的方案。")
+                } else {
+                    appendLine("我拆了一下，这件事可以分 ${plan.steps.size} 步做：")
+                    plan.steps.forEachIndexed { i, step ->
+                        appendLine("${i + 1}. ${step.title}")
+                        if (step.description.isNotBlank()) appendLine("   ${step.description}")
+                        if (step.dependsOn.isNotEmpty()) appendLine("   前置：${step.dependsOn.joinToString("、")}")
+                        if (step.needsApproval) appendLine("   ⚠️ 这步涉及外部操作，执行前我会再向你确认一次")
+                    }
+                    if (plan.deadline > 0) {
+                        appendLine("")
+                        appendLine("期限：${java.text.SimpleDateFormat("M月d日 HH:mm", java.util.Locale.CHINA).format(java.util.Date(plan.deadline))}")
+                    }
+                    appendLine("")
+                    append("回「同意」我就按这个做；回「拒绝」我就不做；要改直接说。")
                 }
-                appendLine("")
-                append("回「同意」我就按这个做；要改直接说（比如「第 2 步先别做」）。")
             },
             task.id,
             awaitingApproval = true,

@@ -179,15 +179,42 @@ object ZhuliAgentRuntime : KoinComponent {
         return _loop.confirmPlan(taskId)
     }
 
-    /** 批次3：规划入口（[AgentLoop.planGoal] 包装；planner 已注入 loop）。 */
-    suspend fun planGoal(
+    /** 批次3：用户拒绝计划（计划 REJECTED + 任务取消）。 */
+    fun rejectPlan(taskId: String, reason: String = "用户拒绝了这个计划"): AgentTask? {
+        init(appCtx ?: throw IllegalStateException("runtime 未初始化"))
+        return _loop.rejectPlan(taskId, reason)
+    }
+
+    /** 批次3：用户改了目标/约束 → 重新规划（保留已完成步骤）。 */
+    suspend fun replan(taskId: String, newGoal: String): AgentPlan? {
+        init(appCtx ?: throw IllegalStateException("runtime 未初始化"))
+        return _loop.replan(taskId, newGoal)
+    }
+
+    /** 批次3：用户补充了计划缺失信息 → 结合回答重新出方案。 */
+    suspend fun answerQuestions(taskId: String, answer: String): AgentPlan? {
+        init(appCtx ?: throw IllegalStateException("runtime 未初始化"))
+        return _loop.answerQuestions(taskId, answer)
+    }
+
+    /**
+     * 批次3：**唯一**的"规划 + 执行"入口（[AgentLoop.startWithPlanning] 包装）。
+     * 规划失败会在这个任务上直接执行，不会再因去重把任务卡在 PENDING。
+     */
+    suspend fun startWithPlanning(
         goal: String,
         origin: String = "chat",
         sessionId: String = "",
         localOnly: Boolean = false,
-    ): Pair<AgentPlan?, AgentTask>? {
-        init(appCtx ?: throw IllegalStateException("runtime 未初始化"))
-        return _loop.planGoal(goal, origin, sessionId = sessionId, localOnly = localOnly)
+        wantPlan: Boolean = true,
+    ): AgentLoop.StartOutcome = withContext(Dispatchers.IO) {
+        check(initialized) { "ZhuliAgentRuntime 未初始化，请先 init(context)" }
+        // 与 [start] 完全同口径：隐私闸门 + 缺会话时的一次性隔离会话。
+        val effectiveSession = sessionId.ifBlank { "anon-${java.util.UUID.randomUUID()}" }
+        _loop.startWithPlanning(
+            goal, origin = origin, sessionId = effectiveSession,
+            localOnly = localOnly || privacyDemandsLocal(goal), wantPlan = wantPlan,
+        )
     }
 
     /** UI 取用的是同一个实例，不再每次 new 出一个没有授权/并发状态的空壳。 */

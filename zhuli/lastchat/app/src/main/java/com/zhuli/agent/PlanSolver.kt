@@ -2,7 +2,6 @@ package com.zhuli.agent
 
 import com.zhuli.core.ZhuliLog as Log
 import java.util.TimeZone
-import kotlinx.coroutines.runBlocking
 
 /**
  * 批次3：把目标变成**结构化、可执行、可校验**的计划。
@@ -111,7 +110,6 @@ class PlanSolver(
         if (plan.steps.isEmpty() || plan.steps.size > maxSteps) return null
 
         val byTitle = LinkedHashMap<String, PlanStep>()
-        val fixed = ArrayList<PlanStep>()
         for (step in plan.steps) {
             val title = step.title.trim()
             if (title.isBlank()) return null
@@ -138,10 +136,10 @@ class PlanSolver(
                 if (byTitle.keys.indexOf(d) >= i) return null         // 后向引用 = 潜在环
                 deps.add(d)
             }
-            // 重新规划：已完成步骤保留状态，其余置 TODO
+            // 重新规划：已完成步骤保留状态，其余置 PENDING
             val status = when {
                 step.title in input.doneStepIds -> PlanStepStatus.DONE
-                else -> PlanStepStatus.TODO
+                else -> PlanStepStatus.PENDING
             }
             out.add(step.copy(dependsOn = deps, status = status))
         }
