@@ -295,6 +295,104 @@ class MemoryRepo(private val db: Db) {
         return expired
     }
 
+    /**
+     * 批次2：清理**孤儿队列行**与**陈旧向量**。
+     *
+     * 两类孤儿（真实存在，读路径安全但会永久残留）：
+     * 1. 队列行为**非 ACTIVE** 事实残留：pendingVectorFacts 只取 ACTIVE + attempts<3，
+     *    过期/拒绝/删除/被取代的事实对应的队列行永远不会被 drainLoop 取走；
+     * 2. attempts>=3 的失败行：重试上限到达后同样永久残留。
+     * 3. 陈旧向量：状态提交与 dropVector 之间进程崩溃（rejectFact/deleteFact/expireDue
+     *    的 dropVector 在事务**之后**执行）会留下指向已失效事实的向量 —— 读路径已按
+     *    ACTIVE 过滤（不会召回），但物理上仍是孤儿。
+     *
+     * 清理规则：**以主表有效状态为唯一权威**。只删"主表已不是 ACTIVE"的向量与队列行，
+     * 绝不碰仍 ACTIVE 的记忆向量。幂等：可重复执行。
+     */
+    fun purgeDeadQueueAndStaleVectors(): Int {
+        val db = db.writableDatabase
+        var n = 0
+        db.beginTransaction()
+        try {
+            // 2a) 非 ACTIVE 事实：队列行 + 陈旧向量一起删（主表已失效，向量不可能再被召回）。
+            //     扫描**两张表**：队列行可能已被 dropVector 删掉（reject/expire 时），
+            //     但向量行可能仍是 crash 残留 —— 只扫队列会漏掉这类孤儿。
+            val queueDead = db.rawQuery(
+                "SELECT q.${Db.COL_VQ_FACT} FROM ${Db.TABLE_VEC_QUEUE} q " +
+                    "JOIN ${T_MEM_ITEM} i ON i.id=q.${Db.COL_VQ_FACT} " +
+                    "WHERE i.status <> 'ACTIVE'",
+                null,
+            ).use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
+            val vecOrphans = db.rawQuery(
+                "SELECT v.${Db.COL_FV_FACT} FROM ${Db.TABLE_FACT_VEC} v " +
+                    "LEFT JOIN ${T_MEM_ITEM} i ON i.id=v.${Db.COL_FV_FACT} " +
+                    "WHERE i.id IS NULL OR i.status <> 'ACTIVE'",
+                null,
+            ).use { c -> buildList { while (c.moveToNext()) add(c.getLong(0)) } }
+            val deadIds = (queueDead + vecOrphans).distinct()
+            for (id in deadIds) {
+                db.delete(Db.TABLE_FACT_VEC, "${Db.COL_FV_FACT}=?", arrayOf(id.toString()))
+                db.delete(Db.TABLE_VEC_QUEUE, "${Db.COL_VQ_FACT}=?", arrayOf(id.toString()))
+                n++
+            }
+            // 2b) ACTIVE 但重试上限到达的：只删队列行（放弃重试），
+            //     **不删向量** —— 向量若已写入就是有效的，删了反而丢召回
+            // delete() 返回实际删除的行数
+            n += db.delete(
+                Db.TABLE_VEC_QUEUE,
+                "${Db.COL_VQ_ATTEMPTS} >= 3",
+                null,
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return n
+    }
+
+    /**
+     * 批次2：向量健康检查（自检 UI 用）。
+     * @return (陈旧向量数, 孤儿队列行数) —— 理想为 (0, 0)
+     */
+    fun vectorHealth(): Pair<Int, Int> {
+        // 陈旧向量：指向不存在或非 ACTIVE 事实的向量
+        val staleVectors = db.readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM ${Db.TABLE_FACT_VEC} v " +
+                "LEFT JOIN ${T_MEM_ITEM} i ON i.id=v.${Db.COL_FV_FACT} " +
+                "WHERE i.id IS NULL OR i.status <> 'ACTIVE'",
+            null,
+        ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        // 孤儿队列行：非 ACTIVE 事实的队列行 + ACTIVE 但重试上限到达的行
+        val deadQueue = db.readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM ${Db.TABLE_VEC_QUEUE} q " +
+                "JOIN ${T_MEM_ITEM} i ON i.id=q.${Db.COL_VQ_FACT} " +
+                "WHERE i.status <> 'ACTIVE' OR q.${Db.COL_VQ_ATTEMPTS} >= 3",
+            null,
+        ).use { if (it.moveToFirst()) it.getInt(0) else 0 }
+        return staleVectors to deadQueue
+    }
+
+    /**
+     * 批次2：恢复被软删的记忆（[MemoryStore.restore] 的门面）。
+     *
+     * 补齐此前缺失的一环：恢复成 ACTIVE/CANDIDATE 后**重建向量队列** ——
+     * 软删时向量已被 dropVector 删除，恢复成有效记忆却不在向量索引里，
+     * 要等 rebuild()/换空间/存量补建才能召回。
+     * 幂等：AlreadyPresent/NotDeleted/NotFound 不入队。
+     */
+    fun restoreFact(id: Long, now: Long): RestoreResult {
+        val result = store().restore(id, now)
+        // 只有恢复成**有效状态**（ACTIVE / 待裁决 CANDIDATE）才重建向量 ——
+        // 恢复成 EXPIRED/REJECTED/SUPERSEDED 的记忆不是有效记忆，不进向量索引。
+        if (result is RestoreResult.Restored &&
+            (result.status == MemoryStatus.ACTIVE || result.status == MemoryStatus.CANDIDATE)
+        ) {
+            enqueueVector(id, now)
+            onIndexRequested?.invoke()
+        }
+        return result
+    }
+
     /** C4-4：一条记忆的完整修订历史（旧→新）。 */
     fun historyOf(id: Long, limit: Int = 100): List<RevisionRow> {
         if (limit <= 0) return emptyList()
@@ -386,9 +484,12 @@ class MemoryRepo(private val db: Db) {
         return MemoryRanker.conflicts(actionable)
     }
 
-    fun resolveConflict(keepId: Long, dropId: Long, now: Long) {
-        store().resolveConflict(keepId, dropId, now)
+    fun resolveConflict(keepId: Long, dropId: Long, now: Long): Boolean {
+        // 守卫拒绝（非 actionable / keep 非 ACTIVE）时**不得**动向量 ——
+        // 否则拒绝一次裁决就把有效记忆的向量删了。
+        if (!store().resolveConflict(keepId, dropId, now)) return false
         dropVector(dropId)
+        return true
     }
 
     // ---------- 向量：严格按 space 隔离（索引表仍是 v16 的两张表） ----------

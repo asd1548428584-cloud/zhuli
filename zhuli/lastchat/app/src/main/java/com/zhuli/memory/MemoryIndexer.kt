@@ -145,6 +145,11 @@ object MemoryIndexer {
             lastError = t.message ?: t.javaClass.simpleName
             Log.w(TAG, "索引循环异常", t)
         } finally {
+            // 批次2：每轮收尾清理孤儿队列行与陈旧向量（非 ACTIVE 事实的残留 +
+            // 重试上限到达的行）。以主表有效状态为唯一权威，绝不误删仍 ACTIVE 的向量。
+            // 失败不影响索引主流程（清理是尽力而为）。
+            runCatching { repoProvider?.invoke()?.purgeDeadQueueAndStaleVectors() }
+                .onFailure { Log.w(TAG, "孤儿清理失败（下轮再试）", it) }
             // 先把 running 交还，再判断收尾窗口是否又来了新通知：
             // 先 release 再检查，才能与 scheduleDrain 的 CAS 形成正确的 happens-before。
             running.set(false)

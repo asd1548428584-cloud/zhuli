@@ -364,8 +364,26 @@ class MemoryStore(private val db: SQLiteDatabase) {
     }
 
     /** 用户裁决冲突：保留 keepId，dropId 标 SUPERSEDED 并写 SUPERSEDES 关系。 */
-    fun resolveConflict(keepId: Long, dropId: Long, now: Long) = write { d ->
+    /**
+     * 用户裁决冲突：保留 keepId，dropId 标 SUPERSEDED。
+     *
+     * **批次2 状态守卫（P1）**：此前对 drop 行**无任何前置校验** ——
+     * DELETED/REJECTED/EXPIRED 的行会被裁决成 SUPERSEDED，产出
+     * "deleted_at>0 但 status=SUPERSEDED" 的僵尸行（墓碑与取代语义互相矛盾）。
+     * 现在：
+     * - drop 行必须是 **isActionable**（ACTIVE 或 CANDIDATE）—— 已删除/拒绝/过期的
+     *   记忆不该再被"裁决"成 SUPERSEDED（那是僵尸行：deleted_at>0 但 status=SUPERSEDED）；
+     * - keep 行同样必须是 **isActionable**（用户裁决"保留候选、取代旧值"是合法场景，
+     *   keep 可以是尚未确认的 CANDIDATE）；
+     * - keepId 与 dropId 相同：拒绝（没有意义的裁决）。
+     */
+    fun resolveConflict(keepId: Long, dropId: Long, now: Long): Boolean = write { d ->
+        if (keepId == dropId) return@write false
         val drop = readItemInternal(d, dropId) ?: return@write false
+        if (!drop.status.isActionable) return@write false
+        val keep = readItemInternal(d, keepId) ?: return@write false
+        if (!keep.status.isActionable) return@write false
+
         d.execSQL(
             "UPDATE $T_MEM_ITEM SET status='SUPERSEDED', superseded_by=?, updated_at=?, invalidated_at=? WHERE id=?",
             arrayOf<Any>(keepId, now, now, dropId),
