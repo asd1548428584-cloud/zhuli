@@ -261,17 +261,43 @@ class MemoryContextTest {
         db.close()
     }
 
-    @Test fun `相关性接近时用户确认获得优先`() = runBlocking {
+    /**
+     * 相关性接近时用户确认优先 —— **必须用两个不同槽位**，否则同槽位会互相取代，
+     * 确认后只剩一条 ACTIVE，根本没得比（旧版本就是这么写错的）。
+     *
+     * 构造：两个不同 predicate（不同槽位），字面相关性接近，仅 basis 不同。
+     * 断言：两者都 ACTIVE → 都在候选 → 排序时确认的那条在前，且分差确实在接近带内。
+     */
+    @Test fun `相关性接近时用户确认优先且两条同时ACTIVE`() = runBlocking {
         val db = openDb()
         val repo = MemoryRepo(db)
-        // 两条都与"住址"相关：一条系统抽取、一条用户确认
-        repo.ingest(listOf(draft("我", "住址", "系统抽取的住址", 0.9)), SourceType.INBOX, 1, 1_000L)
-        repo.ingest(listOf(draft("我", "住址", "用户确认的住址", 0.5)), SourceType.INBOX, 2, 1_000L, activateThreshold = 0.6)
+        // 槽位 1：系统抽取（INBOX）
+        repo.ingest(listOf(draft("我", "住址", "文三路 100 号", 0.9)), SourceType.INBOX, 1, 1_000L)
+        // 槽位 2：用户确认（先在候选，再确认）
+        repo.ingest(
+            listOf(draft("我", "住址备注", "文三路 100 号", 0.5)),
+            SourceType.INBOX, 2, 1_000L, activateThreshold = 0.6,
+        )
         val cand = repo.unconfirmed().single()
         repo.confirmFact(cand.id, 2_000L)
-        // 同槽位会互相取代：确认后 INBOX 那条被 superseded，只剩确认的
+
+        val activeAddr = repo.activeOf("我", "住址")
+        val activeHome = repo.activeOf("我", "住址备注")
+        assertEquals("两条都应保持 ACTIVE", 1, activeAddr.size)
+        assertEquals("两条都应保持 ACTIVE", 1, activeHome.size)
+
+        // 两条相关性确实接近（差在 CLOSE_SCORE_BAND 内），否则这条测试没有意义。
+        // 用「住址」查询：两条 predicate 都含它 → 字面分相同，只有置信度/basis 不同。
+        val hits = repo.search("住址", 10_000L, 24)
+            .filter { it.fact.id == activeAddr.single().id || it.fact.id == activeHome.single().id }
+        assertEquals("两条都应被检索命中", 2, hits.size)
+        val diff = Math.abs(hits[0].score - hits[1].score)
+        assertTrue("分差应在接近带内（实际 $diff）", diff < 0.05)
+
         val built = MemoryContextBuilder.build(repo, "我的住址", now = 10_000L)
-        assertTrue("应注入确认的那条", built.text.contains("用户确认"))
+        assertTrue("应有注入", built.injectedIds.size >= 2)
+        val first = repo.byId(built.injectedIds.first())!!
+        assertEquals("确认的那条应排在前（依据 user_confirmed）", "住址备注", first.predicate)
         db.close()
     }
 

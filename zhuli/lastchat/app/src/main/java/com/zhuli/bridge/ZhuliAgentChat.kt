@@ -123,12 +123,16 @@ object ZhuliAgentChat {
 
     /**
      * 尝试用 Agent 处理一条用户消息。
+     *
+     * @param sessionId 真实会话 ID（C3）：用于**隔离近期历史** —— 不同聊天会话的
+     *        recentGoals 不能互相污染。传空时由 Runtime 落成一次性隔离会话
+     *        （不是"default"），绝不把无关会话合并。
      * @return null = 不该由 Agent 处理（或 Agent 失败），调用方退回普通聊天
      */
-    suspend fun tryHandle(context: Context, text: String): Reply? {
+    suspend fun tryHandle(context: Context, text: String, sessionId: String = ""): Reply? {
         if (!needsAgent(text)) return null
         ZhuliAgentRuntime.init(context)
-        val outcome = runCatching { ZhuliAgentRuntime.start(text, origin = "chat") }
+        val outcome = runCatching { ZhuliAgentRuntime.start(text, origin = "chat", sessionId = sessionId) }
             .onFailure { Log.w("zhuli.chat", "agent start failed", it) }
             .getOrNull() ?: return null
         return toReply(outcome)

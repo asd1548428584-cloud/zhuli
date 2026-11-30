@@ -16,6 +16,14 @@ package com.zhuli.memory
  */
 object MemoryContextBuilder {
 
+    /**
+     * 「相关性接近」的判定阈值：检索分差值小于它时，视为两条记忆同样相关，
+     * 此时才由 confidence_basis / confidence / 时间做次级排序。
+     * 取 0.05 —— 相对 score 的量级（0..1）约 5%，只覆盖「几乎打平」的情况，
+     * 不足以让弱相关事实凭用户确认身份跨越明显的相关性差距。
+     */
+    private const val CLOSE_SCORE_BAND = 0.05
+
     /** 注入预算（集中管理，避免散落硬编码）。 */
     data class Budget(
         /** 记忆上下文的总字符上限（含标题与说明）。 */
@@ -115,31 +123,43 @@ object MemoryContextBuilder {
             repo.conflicts().flatMap { (a, b) -> listOf(a.slot, b.slot) }.toSet()
         }.getOrDefault(emptySet())
 
-        // 排序：**相关性主导**，可信度与时效作为加权项 —— 不是取代相关性。
-        // 纯按 basis 排会让"弱相关的用户确认事实"压过"强相关事实"，那是错的：
-        // 用户问的问题先得是一个相关的事，才谈得上它有多可信。
-        val picked = hits
+        // 排序：**以检索分（FactHit.score）为唯一主依据**。
+        //
+        // score 已由 MemoryRanker 综合了五路信号：字面 0.45 + 实体 0.20 + 时效 0.20 +
+        // 置信度 0.15 + 类型加成。此前这里又叠加 recencyBonus 与 basisRank，等于把时效和
+        // 置信度**重复计算一遍**，会让弱相关的用户确认事实压过明显更相关的事实。
+        // 现在只做两件事：① 按 score 降序；② 在同一「相关性接近簇」内用 confidence_basis
+        // 做次级排序（`相关性接近时用户确认优先`，但不会跨越明显的相关性差距）。
+        val eligible = hits
             .asSequence()
             .filter { it.fact.status == FactStatus.ACTIVE }      // 只注当前有效事实
             .mapNotNull { h ->
                 sanitize(h.fact)?.let { Picked(h.fact, it, bases[h.fact.id] ?: "", h.score) }
             }
-            .map { it to finalRank(it, now) }
-            .sortedWith(
-                // 最终分 = 相关性 + 可信度加成 + 时效加成
-                compareByDescending<Pair<Picked, Double>> { it.second }
-                    .thenByDescending { it.first.score }
-                    .thenByDescending { it.first.fact.observedAt },
-            )
-            .map { it.first }
-            // 预算截断用**最终排序**结果（先按相关性+可信度排完再截断，
-            // 不是先按可信度截断候选再考虑相关性）
-            .take(budget.maxItems)
+            .sortedByDescending { it.score }
             .toList()
 
-        if (picked.isEmpty()) return Built("", hitIds, emptyList())
+        val picked = ArrayList<Picked>(eligible.size)
+        var i = 0
+        while (i < eligible.size) {
+            // [i, j) 是一个"分数接近"的簇：簇首分数与成员分差 < CLOSE_SCORE_BAND
+            var j = i + 1
+            while (j < eligible.size && eligible[i].score - eligible[j].score < CLOSE_SCORE_BAND) j++
+            val cluster = eligible.subList(i, j).sortedWith(
+                compareByDescending<Picked> { basisRank(it.basis) }
+                    .thenByDescending { it.fact.confidence }
+                    .thenByDescending { it.fact.observedAt },
+            )
+            picked.addAll(cluster)
+            i = j
+        }
 
-        val (text, injected) = render(picked, conflictSlots, budget)
+        // 预算截断用**最终排序**结果（先排完再截断），不是先按可信度截候选
+        val finalPicked = picked.take(budget.maxItems).toList()
+
+        if (finalPicked.isEmpty()) return Built("", hitIds, emptyList())
+
+        val (text, injected) = render(finalPicked, conflictSlots, budget)
         return Built(text, hitIds, injected)
     }
 
@@ -155,33 +175,6 @@ object MemoryContextBuilder {
          */
         val score: Double,
     )
-
-    /**
-     * 最终排序分 = 相关性（主导） + 可信度加成 + 时效加成。
-     *
-     * 权重必须让**相关性压得住可信度**：
-     * 强相关普通置信（score≈0.6）应排弱相关用户确认（score≈0.1）之前。
-     * 故 relevanceFactor 量级 ~1.0，basis 加成上限 0.25，时效上限 0.10 ——
-     * 只有两条相关性接近时，可信度才起决定作用。
-     */
-    private fun finalRank(p: Picked, now: Long): Double {
-        val relevance = p.score.coerceIn(0.0, 1.0) * 1.0
-        val trust = basisRank(p.basis) / 20.0                       // 0..0.25
-        val recency = recencyBonus(p.fact.observedAt, now)           // 0..0.10
-        return relevance + trust + recency
-    }
-
-    /** 时效加成：7 天内 +0.10，30 天内 +0.06，一年内 +0.02，更早为 0。 */
-    private fun recencyBonus(observedAt: Long, now: Long): Double {
-        if (observedAt <= 0L || now <= observedAt) return 0.05
-        val days = (now - observedAt) / 86_400_000.0
-        return when {
-            days <= 7 -> 0.10
-            days <= 30 -> 0.06
-            days <= 365 -> 0.02
-            else -> 0.0
-        }
-    }
 
     private fun basisRank(basis: String): Int = when (basis) {
         ConfidenceBasis.USER_CONFIRMED.name -> 5

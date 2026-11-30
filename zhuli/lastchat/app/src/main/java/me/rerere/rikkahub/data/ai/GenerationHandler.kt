@@ -699,7 +699,11 @@ class GenerationHandler(
             }
             val agentReply = runCatching {
                 com.zhuli.bridge.ZhuliAgentChat.handleApproval(context, userText)
-                    ?: com.zhuli.bridge.ZhuliAgentChat.tryHandle(context, userText)
+                    ?: com.zhuli.bridge.ZhuliAgentChat.tryHandle(
+                        context, userText,
+                        // C3：把真实会话 ID 传下去 —— 不同会话的近期消息必须隔离
+                        sessionId = activeConversationId?.toString().orEmpty(),
+                    )
             }.onFailure {
                 com.zhuli.core.ZhuliLog.w("chat.bridge", "zhuli agent bridge failed, fallback to chat", it)
                 Log.w(TAG, "zhuli agent bridge failed, fallback to chat", it)

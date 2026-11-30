@@ -95,21 +95,34 @@ class SqlAgentStore(private val db: Db) : AgentStore {
     ).use { c -> if (c.moveToNext()) c.getInt(0) else 0 }
 
     /**
-     * C3：最近几条来自聊天的用户目标（旧→新），供记忆检索识别代词/简称/连续追问。
+     * C3：**同一会话**最近几条用户目标（旧→新），供记忆检索识别代词/简称/连续追问。
      *
-     * 为什么不用 sessionId：会话标识存在 pending_call 的 TaskContext 信封里（JSON），
-     * 不是独立列，按它过滤要反序列化全表。单用户手机场景下「最近几条 chat 目标」
-     * 已经能覆盖代词所指，且开销可忽略。
+     * 严格按 sessionId 过滤 —— 不同聊天会话的近期消息绝不互相污染。
+     *
+     * 为什么不用 SQL 直接过滤 sessionId：该字段不在独立列里，而是随
+     * `pending_call` 的 [TaskContext] 信封持久化（v16 起）。为避免改表结构，
+     * 这里多取若干候选再解析信封精筛；信封解不出时按"不属于本会话"处理（宁可少用历史，
+     * 也不拿别的会话的消息去解释代词）。
      */
     override fun recentGoals(sessionId: String, limit: Int): List<String> {
-        if (limit <= 0) return emptyList()
+        if (limit <= 0 || sessionId.isBlank()) return emptyList()
+        val cap = (limit * 8).coerceAtLeast(limit)
         return db.readableDatabase.rawQuery(
-            "SELECT ${Db.COL_T_GOAL} FROM ${Db.TABLE_TASK} WHERE ${Db.COL_T_ORIGIN}='chat' " +
-                "ORDER BY ${Db.COL_T_CREATED} DESC LIMIT $limit",
+            "SELECT ${Db.COL_T_GOAL}, ${Db.COL_T_PENDING} FROM ${Db.TABLE_TASK} " +
+                "WHERE ${Db.COL_T_ORIGIN}='chat' ORDER BY ${Db.COL_T_CREATED} DESC LIMIT $cap",
             null,
         ).use { c ->
-            buildList { while (c.moveToNext()) c.getString(0)?.takeIf { it.isNotBlank() }?.let { add(it) } }
-        }.reversed()   // 旧→新，读起来像对话
+            buildList {
+                while (c.moveToNext()) {
+                    if (size >= limit) break
+                    val goal = c.getString(0)?.takeIf { it.isNotBlank() } ?: continue
+                    val raw = c.getString(1) ?: ""
+                    val sid = runCatching { TaskContextCodec.decode(raw, "").sessionId }
+                        .getOrNull().orEmpty()
+                    if (sid == sessionId) add(goal)
+                }
+            }.reversed()   // 旧→新，读起来像对话
+        }
     }
 
     override fun recent(limit: Int): List<AgentTask> = list(

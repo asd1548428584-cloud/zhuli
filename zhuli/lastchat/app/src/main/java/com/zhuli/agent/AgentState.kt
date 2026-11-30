@@ -232,6 +232,17 @@ class InMemoryAgentStore : AgentStore {
     @Synchronized
     override fun get(id: String): AgentTask? = tasks[id]
 
+    /** C3：内存实现同样**严格按会话**过滤 —— 测试用的替身也不能放过跨会话污染。 */
+    @Synchronized
+    override fun recentGoals(sessionId: String, limit: Int): List<String> {
+        if (limit <= 0 || sessionId.isBlank()) return emptyList()
+        return tasks.values
+            .filter { it.origin == "chat" && it.sessionId == sessionId }
+            .sortedBy { it.createdAt }
+            .map { it.goal }
+            .takeLast(limit)
+    }
+
     @Synchronized
     override fun update(task: AgentTask) {
         if (tasks.containsKey(task.id)) tasks[task.id] = task

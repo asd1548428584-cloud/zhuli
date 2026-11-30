@@ -171,11 +171,15 @@ object ZhuliAgentRuntime : KoinComponent {
         sessionId: String = "",
     ) = withContext(Dispatchers.IO) {
         check(initialized) { "ZhuliAgentRuntime 未初始化，请先 init(context)" }
-        // 没显式给会话 ID 时用固定的默认会话：同一聊天页连发两条任务必须串行，
-        // 否则两个循环会同时写同一任务的步骤和状态。
+        // C3：会话 ID 决定「近期消息隔离」。
+        // - 有真实 ID：用它（同会话串行、recentGoals 严格按会话查）
+        // - 没有 ID：生成**一次性隔离会话**（`anon-<任务号>`），而不是固定的 "default"。
+        //   旧实现把所有缺 ID 的入口都塞进 "default"，等于不同聊天会话共享近期消息，
+        //   代词追问会串味；用一次性 ID 后，这类入口既不串味，也仍能拿到「本次任务内」的上下文。
+        val effectiveSession = sessionId.ifBlank { "anon-${java.util.UUID.randomUUID()}" }
         loop().start(
             goal, origin, localOnly = localOnly || privacyDemandsLocal(goal),
-            sessionId = sessionId.ifBlank { "default" },
+            sessionId = effectiveSession,
         )
     }
 
