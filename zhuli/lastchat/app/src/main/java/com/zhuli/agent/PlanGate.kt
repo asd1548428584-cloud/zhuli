@@ -52,34 +52,49 @@ object PlanGate {
                 out[c.id] = CallAssociation(c.id, null, CallBelonging.UNPLANNED)
                 continue
             }
-            // 三轮 P1：同一工具对应多个步骤时**消歧** ——
-            // 只考虑"可执行且依赖满足"的候选；顺序执行语义下取计划顺序第一个
-            // （确定性：不因调用顺序随机选步骤）。没有可执行候选时保守取第一个并 FORBIDDEN。
+            // 六轮 P1：同一工具对应多个步骤时**消歧** ——
+            // 只考虑"可执行且依赖满足"的候选：
+            // - 恰好一个 → 匹配（"第一个 DONE、第二个依赖满足"这类场景自然落到唯一可执行者）；
+            // - 多个 → **歧义阻断**（不默认选第一个，交给模型重新规划）；
+            // - 零个 → 保守取第一个并 FORBIDDEN（依赖未满足/已完成/已失败等）。
             val executable = candidates.filter { s ->
                 s.status.executable && s.id !in blockedIds && depsSatisfied(plan, s)
             }
-            val step = executable.firstOrNull() ?: candidates.first()
+            when {
+                executable.size > 1 -> {
+                    out[c.id] = CallAssociation(
+                        c.id, null, CallBelonging.FORBIDDEN,
+                        denyReason = "同一工具对应多个可执行的计划步骤，无法确定执行哪一个，已阻断（请重新规划）",
+                    )
+                    continue
+                }
+                executable.size == 1 -> {
+                    out[c.id] = CallAssociation(c.id, executable[0].id, CallBelonging.MATCHED)
+                    continue
+                }
+            }
+            val step = candidates.first()
             val notExecutable = step.status == PlanStepStatus.DONE ||
                 step.status == PlanStepStatus.FAILED ||
                 step.status == PlanStepStatus.CANCELLED ||
                 step.id in blockedIds ||
                 !depsSatisfied(plan, step) // 依赖没满足（READY/PENDING 一律不算）
             out[c.id] = if (notExecutable) {
-                CallAssociation(
-                    c.id, step.id, CallBelonging.FORBIDDEN,
-                    denyReason = when {
-                        step.status == PlanStepStatus.DONE ->
-                            "计划里的「${step.title}」已经完成，不重复执行"
-                        step.status == PlanStepStatus.FAILED ->
-                            "计划里的「${step.title}」已失败，需要先调整计划"
-                        step.status == PlanStepStatus.CANCELLED ->
-                            "计划里的「${step.title}」已取消"
-                        else -> "计划里的「${step.title}」前置步骤还没完成，不能执行"
-                    },
-                )
-            } else {
-                CallAssociation(c.id, step.id, CallBelonging.MATCHED)
-            }
+            CallAssociation(
+                c.id, step.id, CallBelonging.FORBIDDEN,
+                denyReason = when {
+                    step.status == PlanStepStatus.DONE ->
+                        "计划里的「${step.title}」已经完成，不重复执行"
+                    step.status == PlanStepStatus.FAILED ->
+                        "计划里的「${step.title}」已失败，需要先调整计划"
+                    step.status == PlanStepStatus.CANCELLED ->
+                        "计划里的「${step.title}」已取消"
+                    else -> "计划里的「${step.title}」前置步骤还没完成，不能执行"
+                },
+            )
+        } else {
+            CallAssociation(c.id, step.id, CallBelonging.MATCHED)
+        }
         }
         return out
     }
@@ -288,11 +303,22 @@ object PlanGate {
         now: Long,
     ): AgentPlan {
         if (result.ok) return syncStepFromResult(plan, call, result, now)
-        val step = plan.steps.firstOrNull {
+        // 六轮 P1：失败结果定位步骤 ——
+        // 1) 优先 RUNNING 且 toolHint 命中的步骤（执行中的那个）；
+        // 2) 否则只有一个非 DONE 候选时才标 FAILED；
+        // 3) 同一工具多个非 DONE 候选且无法区分 → **保守不动**（不随便标错步骤）。
+        val running = plan.steps.firstOrNull {
+            it.status == PlanStepStatus.RUNNING && it.toolHint == call.name
+        }
+        if (running != null) return failStep(plan, running.id, result.error.ifBlank { result.text }, now)
+        val candidates = plan.steps.filter {
             it.toolHint == call.name && it.status != PlanStepStatus.DONE
         }
-            ?: return plan
-        return failStep(plan, step.id, result.error.ifBlank { result.text }, now)
+        if (candidates.size == 1) {
+            return failStep(plan, candidates[0].id, result.error.ifBlank { result.text }, now)
+        }
+        // 歧义（多个候选且都不是 RUNNING）→ 保守不动，步骤状态保持原样
+        return plan
     }
 
     /** 任务终态 → 计划状态同步。 */

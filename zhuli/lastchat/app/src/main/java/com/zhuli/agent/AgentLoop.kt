@@ -975,11 +975,14 @@ class AgentLoop(
         task = move(task, TaskStatus.RUNNING)
 
         // 审批点之后还有调用：按原顺序继续，**逐个走统一入口** ——
-        // 每次重新读计划、重新核验依赖与匹配；下一项需要审批就挂起（队列已持久化）。
+        // 每次重新读计划、重新核验依赖与匹配；下一项需要审批就挂起。
         // **批准第一项不等于剩余调用都获得授权**（五轮 P1）。
+        // 六轮 P1：**带索引遍历**，把"当前调用之后的全部调用"作为 remaining 传下去 ——
+        // 否则当前调用再次需要审批时，newApproval 会把剩余队列写成空，后面的调用永久丢失。
         val remaining = CallCodec.decode(approval.remainingCallsJson)
-        for (next in remaining) {
-            when (val r = processPlannedCall(task, next, emptyList())) {
+        for ((index, next) in remaining.withIndex()) {
+            val tail = remaining.drop(index + 1)
+            when (val r = processPlannedCall(task, next, tail)) {
                 is PlannedCallResult.Executed -> task = r.task
                 is PlannedCallResult.Suspended -> return r.outcome
                 is PlannedCallResult.Cancelled -> return cancelled(taskId)

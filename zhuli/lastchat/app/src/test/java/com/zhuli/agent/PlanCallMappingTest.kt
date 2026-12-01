@@ -224,6 +224,65 @@ class PlanCallMappingTest {
         assertEquals(PlanStepStatus.DONE, matched.getValue("合并").status)
     }
 
+    // ---------------------------------------------------------------- 六轮：同工具消歧
+
+    @Test fun `同工具只有一个可执行候选时唯一匹配`() {
+        val p = plan(
+            step("建提醒一", tool = "create_reminder", status = PlanStepStatus.DONE),
+            step("建提醒二", deps = listOf("建提醒一"), tool = "create_reminder", status = PlanStepStatus.READY),
+        )
+        val m = PlanGate.callMapping(p, listOf(call("c1", "create_reminder")))
+        assertEquals(PlanGate.CallBelonging.MATCHED, m.getValue("c1").belonging)
+        assertEquals("建提醒二", m.getValue("c1").stepId)
+    }
+
+    @Test fun `同工具两个可执行候选且无法区分时阻断`() {
+        val p = plan(
+            step("建提醒一", tool = "create_reminder", status = PlanStepStatus.READY),
+            step("建提醒二", tool = "create_reminder", status = PlanStepStatus.READY),
+        )
+        val m = PlanGate.callMapping(p, listOf(call("c1", "create_reminder")))
+        assertEquals("歧义必须阻断", PlanGate.CallBelonging.FORBIDDEN, m.getValue("c1").belonging)
+        assertTrue(m.getValue("c1").reason().contains("无法确定"))
+    }
+
+    @Test fun `第一个 DONE 第二个依赖满足时第二次调用匹配第二个`() {
+        val p = plan(
+            step("建提醒一", tool = "create_reminder", status = PlanStepStatus.DONE),
+            step("建提醒二", deps = listOf("建提醒一"), tool = "create_reminder", status = PlanStepStatus.READY),
+        )
+        // 第一个调用匹配"建提醒一"？不 —— 建提醒一已 DONE → 不可执行 → 落在唯一可执行的建提醒二
+        val m1 = PlanGate.callMapping(p, listOf(call("c1", "create_reminder")))
+        assertEquals("建提醒二", m1.getValue("c1").stepId)
+        // 建提醒二完成后，再来一次 → 两个都 DONE → FORBIDDEN（不重复执行）
+        val p2 = p.copy(steps = p.steps.map { st ->
+            if (st.id == "建提醒二") st.copy(status = PlanStepStatus.DONE) else st
+        })
+        val m2 = PlanGate.callMapping(p2, listOf(call("c2", "create_reminder")))
+        assertEquals(PlanGate.CallBelonging.FORBIDDEN, m2.getValue("c2").belonging)
+    }
+
+    @Test fun `applyResult 失败时优先记在 RUNNING 步骤上`() {
+        val p = plan(
+            step("建提醒一", tool = "create_reminder", status = PlanStepStatus.DONE),
+            step("建提醒二", tool = "create_reminder", status = PlanStepStatus.RUNNING),
+        )
+        val failed = PlanGate.applyResult(p, call("c1", "create_reminder"), ToolResult.fail("用户拒绝"), 1_000L)
+        assertEquals("失败必须记在 RUNNING 的建提醒二", PlanStepStatus.FAILED, failed.steps[1].status)
+        assertEquals("建提醒一不受影响", PlanStepStatus.DONE, failed.steps[0].status)
+        assertTrue(failed.steps[1].error.contains("用户拒绝"))
+    }
+
+    @Test fun `applyResult 多个候选且都不是 RUNNING 时保守不动`() {
+        val p = plan(
+            step("建提醒一", tool = "create_reminder", status = PlanStepStatus.READY),
+            step("建提醒二", tool = "create_reminder", status = PlanStepStatus.READY),
+        )
+        val same = PlanGate.applyResult(p, call("c1", "create_reminder"), ToolResult.fail("失败"), 1_000L)
+        assertEquals("歧义不得标错步骤", PlanStepStatus.READY, same.steps[0].status)
+        assertEquals(PlanStepStatus.READY, same.steps[1].status)
+    }
+
     @Test fun `依赖变化（换成不同操作）不继承 DONE`() {
         val oldSteps = listOf(
             step("查天气", tool = "list_weather", status = PlanStepStatus.DONE),

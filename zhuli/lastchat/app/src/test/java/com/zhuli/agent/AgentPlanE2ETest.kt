@@ -302,46 +302,115 @@ class AgentPlanE2ETest {
         assertEquals("依赖满足的第二步也 DONE", PlanStepStatus.DONE, plan.steps[1].status)
     }
 
-    @Test fun `第一项批准后第二项需要审批能正确挂起恢复`() = runBlocking {
-        val store = InMemoryAgentStore()
-        // 第一步 READ_ONLY（批准即执行），第二步 WRITE_LOCAL（需要审批）
-        val loop = AgentLoop(
+    /** 场景 A 的循环体：A 审批 → B 审批 → C（同一批 remainingCalls 连续审批）。 */
+    private fun tripleApprovalLoop(store: InMemoryAgentStore, execCount: HashMap<String, Int>): AgentLoop =
+        AgentLoop(
             router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
-                modelCalls(call("c1", "list_weather")),
-                modelCalls(call("c2", "create_reminder")),
+                // **同一批**模型响应返回三个调用：A(create_reminder) B(create_reminder) C(list_courier)
+                modelCalls(
+                    call("c1", "create_reminder"),
+                    call("c2", "create_reminder"),
+                    call("c3", "list_courier"),
+                ),
                 ModelResponse(text = "完成", providerId = "s", modelId = "s"),
             )))),
             tools = ToolRegistry(listOf(
-                tool("list_weather"),
                 RegisteredTool(
                     ToolSpec("create_reminder", "建提醒", """{"type":"object","properties":{}}"""),
                     Risk.WRITE_LOCAL, "reminder",
-                    execute = { ToolResult.ok("提醒已建") },
+                    execute = {
+                        execCount.merge("create_reminder", 1) { a, b -> a + b }
+                        ToolResult.ok("提醒已建")
+                    },
+                ),
+                RegisteredTool(
+                    ToolSpec("list_courier", "查快递", """{"type":"object","properties":{}}"""),
+                    Risk.READ_ONLY, "read",
+                    execute = {
+                        execCount.merge("list_courier", 1) { a, b -> a + b }
+                        ToolResult.ok("取件码 8899")
+                    },
                 ),
             )),
             store = store,
             policy = PolicyEngine(),
             planner = PlanSolver(ModelRouter(providers = listOf(ScriptedProvider(listOf(
                 ModelResponse(text = """{"steps":[
-                    {"title":"查天气","dependsOn":[],"toolHint":"list_weather"},
-                    {"title":"建提醒","dependsOn":["查天气"],"toolHint":"create_reminder"}]}""",
+                    {"title":"建提醒一","dependsOn":[],"toolHint":"create_reminder"},
+                    {"title":"建提醒二","dependsOn":["建提醒一"],"toolHint":"create_reminder"},
+                    {"title":"查快递","dependsOn":["建提醒二"],"toolHint":"list_courier"}]}""",
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
             ))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
-        val first = loop.confirmPlan(planned.task.id)
-        assertTrue("第一步直接执行完成", first is RunOutcome.Completed)
-        assertEquals("第一步 DONE", PlanStepStatus.DONE, store.getPlan(planned.task.id)!!.steps[0].status)
 
-        // 重新跑一轮让模型再次提出 create_reminder（模拟审批恢复后的下一轮）
-        val second = loop.confirmPlan(planned.task.id)
-        // create_reminder 需要审批 → 挂起（剩余队列已持久化）
-        assertTrue("第二项需要审批 → 挂起", second is RunOutcome.Suspended)
+    @Test fun `连续两次审批后第三项不丢失`() = runBlocking {
+        val store = InMemoryAgentStore()
+        val execCount = HashMap<String, Int>()
+        val loop = tripleApprovalLoop(store, execCount)
+
+        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        // 第一次执行：A 需要审批 → 挂起（B、C 已入剩余队列）
+        val first = loop.confirmPlan(planned.task.id)
+        assertTrue("A 需要审批 → 挂起", first is RunOutcome.Suspended)
+        assertEquals("A 未执行", 0, execCount["create_reminder"] ?: 0)
+
+        // 批准 A → 执行 A；B 再次需要审批 → 挂起
+        val afterA = loop.approve(planned.task.id, allow = true)
+        assertTrue("A 批准后 B 需要审批 → 再次挂起", afterA is RunOutcome.Suspended)
+        assertEquals("A 只执行一次", 1, execCount["create_reminder"] ?: 0)
+
+        // 六轮 P1：第二次审批记录里必须仍包含 C
+        val taskB = store.get(planned.task.id)!!
+        val approvalB = taskB.pendingApproval!!
+        val tailAfterB = CallCodec.decode(approvalB.remainingCallsJson)
+        assertEquals("B 审批时剩余队列必须仍含 C", listOf("c3"), tailAfterB.map { it.id })
+
+        // 批准 B → 执行 B；C（只读）正常执行完成
         val done = loop.approve(planned.task.id, allow = true)
-        assertTrue("批准后完成", done is RunOutcome.Completed)
+        assertTrue("C 执行后任务完成", done is RunOutcome.Completed)
+        assertEquals("create_reminder 只执行两次（A、B）", 2, execCount["create_reminder"] ?: 0)
+        assertEquals("list_courier 只执行一次", 1, execCount["list_courier"] ?: 0)
+
         val plan = store.getPlan(planned.task.id)!!
-        assertEquals("第二步 DONE", PlanStepStatus.DONE, plan.steps[1].status)
+        assertEquals("建提醒一 DONE", PlanStepStatus.DONE, plan.steps[0].status)
+        assertEquals("建提醒二 DONE", PlanStepStatus.DONE, plan.steps[1].status)
+        assertEquals("查快递 DONE", PlanStepStatus.DONE, plan.steps[2].status)
+    }
+
+    @Test fun `连续三项均需审批队列逐级收缩`() = runBlocking {
+        val store = InMemoryAgentStore()
+        val execCount = HashMap<String, Int>()
+        val loop = tripleApprovalLoop(store, execCount)
+
+        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        assertTrue(loop.confirmPlan(planned.task.id) is RunOutcome.Suspended)
+        // A 批准 → B 挂起（剩余 [B→C] 收缩为 [C]）
+        assertTrue(loop.approve(planned.task.id, allow = true) is RunOutcome.Suspended)
+        val t1 = store.get(planned.task.id)!!
+        assertEquals("A 审批后剩余 [C]", listOf("c3"), CallCodec.decode(t1.pendingApproval!!.remainingCallsJson).map { it.id })
+        // B 批准 → C 执行完成
+        assertTrue(loop.approve(planned.task.id, allow = true) is RunOutcome.Completed)
+        assertEquals("三项各执行一次", 2, execCount["create_reminder"] ?: 0)
+        assertEquals(1, execCount["list_courier"] ?: 0)
+    }
+
+    @Test fun `中间步骤被拒绝后后续不自动执行`() = runBlocking {
+        val store = InMemoryAgentStore()
+        val execCount = HashMap<String, Int>()
+        val loop = tripleApprovalLoop(store, execCount)
+
+        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        assertTrue(loop.confirmPlan(planned.task.id) is RunOutcome.Suspended)
+        // A 批准执行
+        assertTrue(loop.approve(planned.task.id, allow = true) is RunOutcome.Suspended)
+        assertEquals(1, execCount["create_reminder"] ?: 0)
+        // B 拒绝：B 不执行，C 不得因 A 已获批而自动执行
+        loop.approve(planned.task.id, allow = false)
+        assertEquals("拒绝后 create_reminder 仍只执行一次（A）", 1, execCount["create_reminder"] ?: 0)
+        assertEquals("C 不得自动执行", 0, execCount["list_courier"] ?: 0)
+        val plan = store.getPlan(planned.task.id)!!
+        assertTrue("B 应保留拒绝原因", plan.steps[1].error.contains("用户拒绝"))
     }
 
     @Test fun `审批恢复不匹配计划步骤时不推进计划`() = runBlocking {
