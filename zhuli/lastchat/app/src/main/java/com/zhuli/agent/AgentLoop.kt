@@ -461,40 +461,46 @@ class AgentLoop(
         val seed = store.get(taskId) ?: return RunOutcome.Failed(
             AgentTask(id = taskId, goal = "", status = TaskStatus.FAILED), "任务不存在"
         )
-        // 批次4：同一任务已经有执行循环在推进 → 立刻返回"已在执行"，**不排队**。
-        // 排队会让 UI 卡好几分钟，用户以为没反应又点一次；真正的互斥仍由任务锁保证。
-        if (AgentCoordinator.taskBusy(taskId)) {
-            onEvent("任务 ${taskId.take(8)} 已有执行循环在推进，忽略重复调用")
+        // 批次4 二轮：用**原子的执行资格标记**拒绝重复推进。
+        // 先 taskBusy() 后取锁有竞争窗口（两个入口都读到 false → 一个排队几分钟），
+        // newKeySet.add() 只有一个能成功，另一个立刻 AlreadyActive，绝不排队。
+        if (!AgentCoordinator.tryAcquireExecution(taskId)) {
+            onEvent("任务 ${taskId.take(8)} 已有执行路径在推进，忽略重复调用")
             return RunOutcome.AlreadyActive(seed)
         }
-        // 必须在**子 Job**里跑：cancel() 只能取消 Agent 自己，绝不能把调用方（UI 协程/测试）
-        // 一起取消掉。否则一次点"取消"会让整个聊天页协程挂掉。
-        return coroutineScope {
-            val guard = async { AgentCoordinator.withLocks(seed.sessionId, taskId) { runInternal(taskId) } }
-            AgentCoordinator.register(taskId, guard)
-            try {
-                val result = guard.await()
-                // 批次3 修复（P1）：执行失败且有计划时，尝试**一次**调整计划；
-                // adjustPlan 内部有 adjustCount 上限，失败步骤不会被无限重试。
-                // 注意：maybeAdjustAfterFailure 是 suspend —— 不能包在 runCatching 的非挂起
-                // lambda 里（那样根本编译不过），这里用显式 try/catch 且取消必须冒泡。
-                if (result is RunOutcome.Failed) {
-                    try {
-                        maybeAdjustAfterFailure(taskId)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (t: Throwable) {
-                        Log.w("zhuli.agent.plan", "adjust after failure failed", t)
+        try {
+            // 必须在**子 Job**里跑：cancel() 只能取消 Agent 自己，绝不能把调用方（UI 协程/测试）
+            // 一起取消掉。否则一次点"取消"会让整个聊天页协程挂掉。
+            return coroutineScope {
+                val guard = async { AgentCoordinator.withLocks(seed.sessionId, taskId) { runInternal(taskId) } }
+                AgentCoordinator.register(taskId, guard)
+                try {
+                    val result = guard.await()
+                    // 批次3 修复（P1）：执行失败且有计划时，尝试**一次**调整计划；
+                    // adjustPlan 内部有 adjustCount 上限，失败步骤不会被无限重试。
+                    // 注意：maybeAdjustAfterFailure 是 suspend —— 不能包在 runCatching 的非挂起
+                    // lambda 里（那样根本编译不过），这里用显式 try/catch 且取消必须冒泡。
+                    if (result is RunOutcome.Failed) {
+                        try {
+                            maybeAdjustAfterFailure(taskId)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (t: Throwable) {
+                            Log.w("zhuli.agent.plan", "adjust after failure failed", t)
+                        }
                     }
+                    result
+                } catch (e: CancellationException) {
+                    // 用户取消会让工具协程抛 CancellationException；不能把它当失败，也不能吞成成功。
+                    markCancelled(taskId, "用户取消（执行中的工具已被要求停止）")
+                    RunOutcome.Cancelled(store.get(taskId) ?: seed)
+                } finally {
+                    if (store.get(taskId)?.status?.terminal == true) AgentCoordinator.finish(taskId)
                 }
-                result
-            } catch (e: CancellationException) {
-                // 用户取消会让工具协程抛 CancellationException；不能把它当失败，也不能吞成成功。
-                markCancelled(taskId, "用户取消（执行中的工具已被要求停止）")
-                RunOutcome.Cancelled(store.get(taskId) ?: seed)
-            } finally {
-                if (store.get(taskId)?.status?.terminal == true) AgentCoordinator.finish(taskId)
             }
+        } finally {
+            // 正常返回 / 异常 / 协程取消都必须释放，否则任务会被永久占住、再也点不了继续
+            AgentCoordinator.releaseExecution(taskId)
         }
     }
 
@@ -628,15 +634,11 @@ class AgentLoop(
             if (stoppedAfterModel != null) return stoppedAfterModel
 
             if (!resp.wantsTools) {
-                // 批次4：先按真实计划算"哪些步骤没执行"，再落任务终态 ——
-                // 顺序反了就会出现"任务 DONE、计划里还有 RUNNING/PENDING 步骤"。
-                val before = store.getPlan(taskId)
-                val leftBehind = before?.steps?.filter {
-                    it.status.executable || it.status == PlanStepStatus.RUNNING
-                }.orEmpty()
-                val summary = if (leftBehind.isEmpty()) "" else
-                    "计划还有 ${leftBehind.size} 步没有执行：" +
-                        leftBehind.joinToString("、") { it.title.take(20) } + "（已随任务收尾标为未执行）"
+                // 批次4 二轮：**只有 DONE 算完成**。失败 / 被阻断 / 没执行的步骤都必须出现在
+                // 最终答复里 —— 原实现只统计 PENDING/READY/RUNNING，把 FAILED/BLOCKED 从结果里
+                // 悄悄省掉了（用户看到"好了"，其实有一步失败、下游被阻断）。
+                val progress = planProgress(taskId)
+                val summary = if (progress != null && !progress.complete) progress.describe() else ""
                 val baseResult = resp.text.ifBlank { "（模型没有给出文字答复）" }
                 val done = current.copy(
                     status = TaskStatus.DONE,
@@ -709,7 +711,10 @@ class AgentLoop(
     ): PlannedCallResult {
         val taskId = task.id
         val plan = store.getPlan(taskId)
-        if (plan == null || plan.steps.isEmpty()) {
+        // 批次4 二轮：**只有 plan == null 才算"没有计划"**。
+        // 原来把"有计划但 steps 为空"也塞进这个分支 —— 空步骤计划因此完全绕过状态门禁，
+        // DRAFT / DONE / CANCELLED 的空计划都能执行工具。
+        if (plan == null) {
             // 无计划：旧行为（Policy/审批照常约束）
             return when (val r = processCall(task, call, remaining, approved = approved)) {
                 is CallResult.Suspended -> PlannedCallResult.Suspended(r.outcome)
@@ -729,6 +734,13 @@ class AgentLoop(
                 else -> "计划当前状态（${plan.status}）不允许执行工具调用"
             }
             store.appendStep(toolStep(taskId, call, ToolResult.fail("计划门禁：$why"), 0))
+            store.appendStep(note(taskId, "已拒绝 ${call.name}：$why"))
+            return PlannedCallResult.Blocked(why)
+        }
+        // 门禁有效但计划是空的：不猜、不放行 —— 明确阻断并记账，让用户/模型看到异常。
+        if (plan.steps.isEmpty()) {
+            val why = "计划里没有任何步骤，无法确定这次调用属于哪一步（计划可能生成失败），已阻断"
+            store.appendStep(toolStep(taskId, call, ToolResult.fail(why), 0))
             store.appendStep(note(taskId, "已拒绝 ${call.name}：$why"))
             return PlannedCallResult.Blocked(why)
         }
@@ -892,11 +904,21 @@ class AgentLoop(
         val seed = store.get(taskId) ?: return RunOutcome.Failed(
             AgentTask(id = taskId, goal = "", status = TaskStatus.FAILED), "任务不存在"
         )
-        return try {
-            AgentCoordinator.withLocks(seed.sessionId, taskId) { approveInternal(taskId, allow, fingerprint) }
-        } catch (e: CancellationException) {
-            markCancelled(taskId, "审批过程中任务被取消")
-            RunOutcome.Cancelled(store.get(taskId) ?: seed)
+        // 批次4 二轮：审批也是一条执行路径（批准后要真的执行工具），必须和执行循环抢同一份
+        // 执行资格。重复点击 / 与后台恢复撞车时，第二个直接 AlreadyActive，不排队也不重跑。
+        if (!AgentCoordinator.tryAcquireExecution(taskId)) {
+            store.appendStep(note(taskId, "同一任务已有执行路径在推进，本次审批未处理（请稍后查看任务状态）"))
+            return RunOutcome.AlreadyActive(seed)
+        }
+        try {
+            return try {
+                AgentCoordinator.withLocks(seed.sessionId, taskId) { approveInternal(taskId, allow, fingerprint) }
+            } catch (e: CancellationException) {
+                markCancelled(taskId, "审批过程中任务被取消")
+                RunOutcome.Cancelled(store.get(taskId) ?: seed)
+            }
+        } finally {
+            AgentCoordinator.releaseExecution(taskId)
         }
     }
 
@@ -1221,18 +1243,33 @@ class AgentLoop(
             attempts = (existing?.attempts ?: 0) + 1,
             createdAt = existing?.createdAt ?: now, updatedAt = now,
         )
-        if (retrying) {
-            runCatching { store.updateToolExecution(exec) }
-                .onFailure { Log.w("zhuli.agent.exec", "复用执行记录失败", it) }
+        // 批次4 二轮：**认领执行意图**必须原子、可核验、失败即停。
+        // 原来先 updateToolExecution（失败只记日志）再 beginToolExecution —— 库里还留着旧的
+        // FAILED/CANCELLED 行、executionId 又相同，三道判断全部"看起来正常"，工具就被重跑了。
+        val claimed = try {
+            store.claimToolExecution(exec)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            store.appendStep(
+                note(task.id, "执行意图无法落库（${t.javaClass.simpleName}）：为避免重复副作用，${call.name} 不执行")
+            )
+            return ToolResult.fail("执行意图无法持久化，未执行（避免重复副作用）。")
         }
-        // 记录写不进去就**不执行**：没有幂等记录的执行，恢复时无法判断是否重复
-        val stored = runCatching { store.beginToolExecution(exec) }.getOrElse { t ->
-            store.appendStep(note(task.id, "执行记录写入失败（${t.javaClass.simpleName}）：为避免重复副作用，本次不执行 ${call.name}"))
-            return ToolResult.fail("执行记录写入失败，未执行（避免重复副作用）。")
-        }
-        if (stored.executionId != exec.executionId) {
-            if (stored.state == ToolExecState.SUCCEEDED) return ToolResult.ok(stored.result.ifBlank { "（已执行）" })
-            return ToolResult.fail("同一操作已在执行中，未重复执行。")
+        if (claimed == null ||
+            claimed.executionId != exec.executionId ||
+            claimed.state != ToolExecState.RUNNING ||
+            claimed.attempts != exec.attempts
+        ) {
+            // 可能是别的执行者刚抢先认领，也可能是库里状态不允许重试 —— 一律保守停止
+            val latest = runCatching { store.findToolExecution(key) }.getOrNull()
+            if (latest?.state == ToolExecState.SUCCEEDED) {
+                store.appendStep(note(task.id, "工具 ${call.name} 已由其他执行路径成功执行，本次复用结果。"))
+                return ToolResult.ok(latest.result.ifBlank { "（已执行）" })
+            }
+            store.appendStep(
+                note(task.id, "无法确认执行意图（${call.name} 当前状态 ${latest?.state?.name ?: "无记录"}），为避免重复副作用本次不执行")
+            )
+            return ToolResult.fail("无法确认执行意图已落库（当前状态 ${latest?.state?.name ?: "无记录"}），未执行。")
         }
         // 记录已落库、工具还没跑：此刻取消 = 从未开始执行 → CANCELLED（可重试），不是 UNKNOWN
         if (cancelRequested(task.id)) {
@@ -1325,29 +1362,67 @@ class AgentLoop(
     }
 
     /**
+     * 批次4 二轮：计划进度的**唯一分类口径** —— 只有 DONE 算完成。
+     *
+     * 最终答复与进度记录都用它，避免"任务结果说还有 1 步没做、进度记录说 2 步"这种两套口径。
+     * FAILED（失败）和 BLOCKED（前置失败被阻断）是**结果的一部分**，绝不能从说明里省掉。
+     */
+    internal data class PlanProgress(
+        val total: Int,
+        val done: List<PlanStep>,
+        val failed: List<PlanStep>,
+        val blocked: List<PlanStep>,
+        /** PENDING / READY / RUNNING / CANCELLED —— 反正不是完成，也不能算成功 */
+        val notRun: List<PlanStep>,
+    ) {
+        val complete: Boolean get() = total > 0 && done.size == total
+
+        private fun titles(list: List<PlanStep>) = list.joinToString("、") { it.title.take(20) }
+
+        fun describe(): String = buildString {
+            append("计划共 $total 步：已完成 ${done.size} 步")
+            if (done.isNotEmpty()) append("（${titles(done)}）")
+            if (failed.isNotEmpty()) {
+                append("；失败 ${failed.size} 步（")
+                append(failed.joinToString("；") { s ->
+                    s.title.take(20) + (if (s.error.isNotBlank()) "：" + s.error.take(60) else "")
+                })
+                append("）")
+            }
+            if (blocked.isNotEmpty()) {
+                append("；被阻断 ${blocked.size} 步（${titles(blocked)}，前置未成功）")
+            }
+            if (notRun.isNotEmpty()) append("；未执行 ${notRun.size} 步（${titles(notRun)}）")
+        }
+    }
+
+    /** 读计划并按 DONE/FAILED/BLOCKED/未执行 分类；没有计划或计划为空返回 null。 */
+    internal fun planProgress(taskId: String): PlanProgress? {
+        val plan = store.getPlan(taskId) ?: return null
+        if (plan.steps.isEmpty()) return null
+        val done = plan.steps.filter { it.status == PlanStepStatus.DONE }
+        val failed = plan.steps.filter { it.status == PlanStepStatus.FAILED }
+        val blocked = plan.steps.filter { it.status == PlanStepStatus.BLOCKED }
+        val notRun = plan.steps.filter {
+            it.status != PlanStepStatus.DONE &&
+                it.status != PlanStepStatus.FAILED &&
+                it.status != PlanStepStatus.BLOCKED
+        }
+        return PlanProgress(plan.steps.size, done, failed, blocked, notRun)
+    }
+
+    /**
      * 批次4：进度摘要 —— 一句笼统的"任务失败"对用户没用。
      *
-     * 明确说明：计划完成了几步、还差哪些、真实执行了几个工具（可能已产生外部影响）、
-     * 有没有结果未知的调用（不会再自动重试）。
+     * 与最终答复**同一口径**（[PlanProgress.describe]）：完成几/N 步、失败/阻断/未执行分别是哪些，
+     * 以及真实执行了几个工具（可能已产生外部影响）、几个结果未知（不会再自动重试）。
      */
     internal fun progressSummary(taskId: String): String? {
-        val plan = store.getPlan(taskId)
+        val progress = planProgress(taskId)
         val execs = runCatching { store.toolExecutions(taskId) }.getOrDefault(emptyList())
-        if (plan == null && execs.isEmpty()) return null
+        if (progress == null && execs.isEmpty()) return null
         val sb = StringBuilder("进度：")
-        if (plan != null && plan.steps.isNotEmpty()) {
-            val done = plan.steps.filter { it.status == PlanStepStatus.DONE }
-            sb.append("计划 ${done.size}/${plan.steps.size} 步已完成")
-            if (done.isNotEmpty()) {
-                sb.append("（").append(done.joinToString("、") { it.title.take(20) }).append("）")
-            }
-            val left = plan.steps.filter {
-                it.status.executable || it.status == PlanStepStatus.RUNNING || it.status == PlanStepStatus.BLOCKED
-            }
-            if (left.isNotEmpty()) {
-                sb.append("；未完成：").append(left.joinToString("、") { it.title.take(20) })
-            }
-        }
+        if (progress != null) sb.append(progress.describe())
         val succeeded = execs.count { it.state == ToolExecState.SUCCEEDED }
         val unknown = execs.count { it.state == ToolExecState.UNKNOWN }
         if (succeeded > 0) sb.append("；已真实执行 $succeeded 个工具调用（外部操作可能已生效）")

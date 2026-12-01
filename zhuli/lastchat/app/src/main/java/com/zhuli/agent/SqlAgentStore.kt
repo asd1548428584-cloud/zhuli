@@ -259,6 +259,59 @@ class SqlAgentStore(private val db: Db) : AgentStore {
         return findToolExecution(exec.idemKey) ?: exec
     }
 
+    override fun claimToolExecution(exec: ToolExecution): ToolExecution? {
+        if (exec.state != ToolExecState.RUNNING) return null
+        val sql = db.writableDatabase
+        if (exec.attempts <= 1) {
+            val cv = ContentValues().apply {
+                put(Db.COL_TX_ID, exec.executionId)
+                put(Db.COL_TX_TASK, exec.taskId)
+                put(Db.COL_TX_TOOL, exec.tool)
+                put(Db.COL_TX_ARGS, exec.args)
+                put(Db.COL_TX_KEY, exec.idemKey)
+                put(Db.COL_TX_STATE, exec.state.name)
+                put(Db.COL_TX_RESULT, "")
+                put(Db.COL_TX_ERROR, "")
+                put(Db.COL_TX_CREATED, exec.createdAt)
+                put(Db.COL_TX_UPDATED, exec.updatedAt)
+                put(Db.COL_TX_ATTEMPTS, exec.attempts)
+            }
+            // 唯一索引 idx_tx_key 保证同一 idemKey 只有一行；冲突 = 别人先认领了
+            val rowId = sql.insertWithOnConflict(
+                Db.TABLE_TOOL_EXEC, null, cv, android.database.sqlite.SQLiteDatabase.CONFLICT_IGNORE
+            )
+            if (rowId == -1L) return null
+        } else {
+            // 重试：**原子条件更新**。历史状态必须是 FAILED/CANCELLED，且 attempts 还是上一轮的值 ——
+            // 两个执行者同时重试时只有一个能把 attempts 推进，另一个拿到 0 行更新。
+            val cv = ContentValues().apply {
+                put(Db.COL_TX_STATE, ToolExecState.RUNNING.name)
+                put(Db.COL_TX_RESULT, "")
+                put(Db.COL_TX_ERROR, "")
+                put(Db.COL_TX_UPDATED, exec.updatedAt)
+                put(Db.COL_TX_ATTEMPTS, exec.attempts)
+            }
+            val updated = sql.update(
+                Db.TABLE_TOOL_EXEC, cv,
+                "${Db.COL_TX_KEY}=? AND ${Db.COL_TX_ATTEMPTS}=? AND ${Db.COL_TX_STATE} IN (?,?)",
+                arrayOf(
+                    exec.idemKey,
+                    (exec.attempts - 1).toString(),
+                    ToolExecState.FAILED.name,
+                    ToolExecState.CANCELLED.name,
+                ),
+            )
+            if (updated != 1) return null
+        }
+        // 回读核验：返回的必须就是本次认领的那条（executionId / RUNNING / attempts 三者都对上）
+        val row = findToolExecution(exec.idemKey) ?: return null
+        return row.takeIf {
+            it.executionId == exec.executionId &&
+                it.state == ToolExecState.RUNNING &&
+                it.attempts == exec.attempts
+        }
+    }
+
     override fun findToolExecution(idemKey: String): ToolExecution? {
         if (idemKey.isBlank()) return null
         return db.readableDatabase.rawQuery(

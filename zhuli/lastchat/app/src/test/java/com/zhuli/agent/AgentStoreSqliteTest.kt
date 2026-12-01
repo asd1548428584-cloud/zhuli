@@ -169,4 +169,97 @@ class AgentStoreSqliteTest {
         val active = store.active().map { it.id }.toSet()
         assertEquals(setOf("run", "wait"), active)
     }
+
+    // ------------------------------------------------ 批次4 二轮：执行意图认领（真库）
+
+    private fun exec(
+        state: ToolExecState,
+        attempts: Int = 1,
+        key: String = "k-claim",
+        id: String = "e-claim",
+    ) = ToolExecution(
+        executionId = id, taskId = "t-claim", tool = "list_weather", args = "{}",
+        idemKey = key, state = state, attempts = attempts, createdAt = 1, updatedAt = 1,
+    )
+
+    @Test
+    fun `认领新执行意图后能读回且字段一致`() {
+        val claimed = store.claimToolExecution(exec(ToolExecState.RUNNING))
+        assertNotNull(claimed)
+        assertEquals("e-claim", claimed!!.executionId)
+        assertEquals(ToolExecState.RUNNING, claimed.state)
+        assertEquals(1, claimed.attempts)
+        // 同一 idemKey 再认领一次（attempts 相同）必须失败：唯一索引兜住
+        assertNull(store.claimToolExecution(exec(ToolExecState.RUNNING)))
+    }
+
+    @Test
+    fun `认领重试：FAILED 才能被原子推进 attempts`() {
+        store.beginToolExecution(exec(ToolExecState.FAILED).copy(error = "上次失败"))
+        val retry = exec(ToolExecState.RUNNING, attempts = 2).copy(updatedAt = 9)
+        val claimed = store.claimToolExecution(retry)
+        assertNotNull("FAILED 记录应可重试", claimed)
+        assertEquals(2, claimed!!.attempts)
+        assertEquals(ToolExecState.RUNNING, claimed.state)
+        assertEquals("重试必须清掉上次的错误", "", claimed.error)
+        // 另一个执行者用同样的 attempts 再来一次 → CAS 失败
+        assertNull("同一 attempts 不能重复认领", store.claimToolExecution(retry))
+    }
+
+    @Test
+    fun `CANCELLED 可重试而 UNKNOWN 与 SUCCEEDED 不可认领`() {
+        store.beginToolExecution(exec(ToolExecState.CANCELLED, key = "k-cancel"))
+        assertNotNull(store.claimToolExecution(exec(ToolExecState.RUNNING, attempts = 2, key = "k-cancel")))
+
+        store.beginToolExecution(exec(ToolExecState.UNKNOWN, key = "k-unknown"))
+        assertNull("UNKNOWN 绝不自动重试", store.claimToolExecution(exec(ToolExecState.RUNNING, attempts = 2, key = "k-unknown")))
+
+        store.beginToolExecution(exec(ToolExecState.SUCCEEDED, key = "k-done"))
+        assertNull("已成功的不再认领", store.claimToolExecution(exec(ToolExecState.RUNNING, attempts = 2, key = "k-done")))
+    }
+
+    @Test
+    fun `真库上 UNKNOWN 记录让 AgentLoop 不执行工具`() = kotlinx.coroutines.runBlocking {
+        val taskId = "t-loop-unknown"
+        store.create(task(id = taskId))
+        val key = "$taskId|list_weather|" + TaskContextCodec.normalizeArgs("{}")
+        store.beginToolExecution(
+            ToolExecution(
+                executionId = "e-old", taskId = taskId, tool = "list_weather", args = "{}",
+                idemKey = key, state = ToolExecState.UNKNOWN, createdAt = 1, updatedAt = 1,
+            )
+        )
+        var runs = 0
+        val provider = object : ModelProvider {
+            override val capabilities = ModelCapabilities(
+                providerId = "p", modelId = "p", kind = ProviderKind.CLOUD, tools = true, tier = 2,
+            )
+            private var i = 0
+            override suspend fun complete(request: ModelRequest): ModelResponse {
+                val n = i++
+                return if (n == 0) ModelResponse(
+                    text = "", toolCalls = listOf(ToolCall("c1", "list_weather", "{}")),
+                    providerId = "p", modelId = "p",
+                ) else ModelResponse(text = "结束了", providerId = "p", modelId = "p")
+            }
+        }
+        val loop = AgentLoop(
+            router = ModelRouter(listOf(provider)),
+            tools = ToolRegistry(
+                listOf(
+                    RegisteredTool(
+                        ToolSpec("list_weather", "查天气", """{"type":"object","properties":{}}"""),
+                        Risk.READ_ONLY, "read",
+                        execute = { runs++; ToolResult.ok("晴") },
+                    )
+                )
+            ),
+            store = store,
+            policy = PolicyEngine(),
+            clock = { 1_000L },
+        )
+        loop.run(taskId)
+        assertEquals("真库里的 UNKNOWN 必须拦住重复执行", 0, runs)
+        assertEquals(ToolExecState.UNKNOWN, store.findToolExecution(key)!!.state)
+    }
 }

@@ -228,6 +228,22 @@ interface AgentStore {
     /** 执行前落一条意图（PENDING/RUNNING）；同 idemKey 已有行时返回已存在的那条。 */
     fun beginToolExecution(exec: ToolExecution): ToolExecution
 
+    /**
+     * 批次4 二轮：**原子认领**一次工具执行 —— 把"我要执行"这件事写成 RUNNING 的那一步。
+     *
+     * 与 [beginToolExecution] 的区别（这正是二轮修复的核心）：
+     * - [beginToolExecution] 是"插入或返回已有行"，返回旧行时调用方无法区分
+     *   "我刚认领成功" 和 "库里还躺着上次那条 FAILED"；
+     * - 本方法要求**返回的记录确实是本次认领的结果**（executionId / state=RUNNING /
+     *   attempts 三者都对得上），否则返回 null，调用方必须停止执行。
+     *
+     * 重试（attempts > 1）必须用原子条件更新取得：只有历史状态是 FAILED / CANCELLED
+     * 且 attempts 未被别人推进时才成功。两个执行者同时重试，只有一个能拿到。
+     *
+     * @return 认领成功且**已核验**的记录；null = 没认领到（别的执行者在跑 / 状态不允许重试）
+     */
+    fun claimToolExecution(exec: ToolExecution): ToolExecution?
+
     fun findToolExecution(idemKey: String): ToolExecution?
 
     fun updateToolExecution(exec: ToolExecution)
@@ -346,6 +362,26 @@ class InMemoryAgentStore : AgentStore {
         execs[exec.idemKey]?.let { return it }
         execs[exec.idemKey] = exec
         return exec
+    }
+
+    /**
+     * 批次4 二轮：CAS 认领。整段在 [Synchronized] 里，等价于"读-判-写"原子完成。
+     */
+    @Synchronized
+    override fun claimToolExecution(exec: ToolExecution): ToolExecution? {
+        if (exec.state != ToolExecState.RUNNING) return null
+        val existing = execs[exec.idemKey]
+        if (existing == null) {
+            execs[exec.idemKey] = exec
+            return exec
+        }
+        // 只有"明确没造成副作用"的历史才允许重试
+        if (existing.state != ToolExecState.FAILED && existing.state != ToolExecState.CANCELLED) return null
+        // 别人已经推进过 attempts（并发重试）→ 认领失败
+        if (existing.attempts >= exec.attempts) return null
+        val claimed = exec.copy(executionId = existing.executionId, createdAt = existing.createdAt)
+        execs[exec.idemKey] = claimed
+        return claimed
     }
 
     @Synchronized

@@ -1,8 +1,10 @@
 package com.zhuli.agent
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -309,7 +311,8 @@ class AgentExecutionClosureTest {
         assertTrue(out is RunOutcome.Completed)
 
         val result = (out as RunOutcome.Completed).task.result
-        assertTrue("结果必须说明还有几步没做，实际：$result", result.contains("还有 1 步没有执行"))
+        assertTrue("结果必须说明还有几步没做，实际：$result", result.contains("未执行 1 步"))
+        assertTrue("结果必须点出是哪一步，实际：$result", result.contains("建提醒"))
         val stored = store.getPlan(planned.task.id)!!
         assertEquals("计划随任务收尾", PlanStatus.DONE, stored.status)
         assertEquals("未执行步骤不得标 DONE", PlanStepStatus.CANCELLED, stored.steps[1].status)
@@ -403,7 +406,7 @@ class AgentExecutionClosureTest {
 
         val text = loop.progressSummary(task.id)
         assertNotNull(text)
-        assertTrue("要写完成比例：$text", text!!.contains("1/3"))
+        assertTrue("要写完成比例：$text", text!!.contains("计划共 3 步：已完成 1 步"))
         assertTrue("要写未完成步骤：$text", text.contains("发通知"))
         assertTrue("要写真实副作用：$text", text.contains("已真实执行 1 个"))
     }
@@ -480,6 +483,285 @@ class AgentExecutionClosureTest {
             "必须留下超时说明",
             store.steps(task.id).any { it.content.contains("超时") || it.content.contains("不可用") },
         )
+    }
+
+    // ---------------------------------------------------------------- 执行意图认领（二轮 P1）
+
+    /** 预先塞一条指定状态的历史执行记录，模拟"上次已经跑过一次"。 */
+    private fun seedExec(
+        store: AgentStore,
+        taskId: String,
+        tool: String,
+        state: ToolExecState,
+        attempts: Int = 1,
+    ): String {
+        val key = "$taskId|$tool|" + TaskContextCodec.normalizeArgs("{}")
+        store.beginToolExecution(
+            ToolExecution(
+                executionId = "e-old", taskId = taskId, tool = tool, args = "{}",
+                idemKey = key, state = state, result = "上次的结果", error = "上次的错误",
+                attempts = attempts, createdAt = 1L, updatedAt = 1L,
+            )
+        )
+        return key
+    }
+
+    /** 重试时"把意图写成 RUNNING"失败 —— 工具一次都不能执行。 */
+    @Test
+    fun `重试时执行意图落库失败则不执行`() = runBlocking {
+        counts.clear()
+        val backing = InMemoryAgentStore()
+        val failing = object : AgentStore by backing {
+            override fun claimToolExecution(exec: ToolExecution): ToolExecution? {
+                if (exec.attempts > 1) throw IllegalStateException("写意图失败")
+                return backing.claimToolExecution(exec)
+            }
+        }
+        val task = backing.create(AgentTask(id = "t-retry-fail", goal = "g", status = TaskStatus.PENDING))
+        seedExec(backing, task.id, "list_weather", ToolExecState.FAILED)
+        val loop = loopOf(
+            failing,
+            ProviderScript(resp("", listOf(call("c1", "list_weather"))), resp("结束")),
+            listOf(countingTool("list_weather")),
+        )
+
+        val out = loop.run(task.id)
+        assertTrue(out is RunOutcome.Completed)
+        assertEquals("意图没落库就不能执行", 0, countOf("list_weather"))
+        assertTrue(
+            "必须留下「执行意图无法落库」的记录",
+            backing.steps(task.id).any { it.content.contains("执行意图无法落库") },
+        )
+    }
+
+    /** 认领"成功"但回读不是 RUNNING（库里还是那条 FAILED）—— 工具一次都不能执行。 */
+    @Test
+    fun `认领回读状态不是 RUNNING 则不执行`() = runBlocking {
+        counts.clear()
+        val backing = InMemoryAgentStore()
+        val lying = object : AgentStore by backing {
+            override fun claimToolExecution(exec: ToolExecution): ToolExecution? =
+                backing.findToolExecution(exec.idemKey) // 原样返回旧记录（FAILED），假装认领成功
+        }
+        val task = backing.create(AgentTask(id = "t-lying", goal = "g", status = TaskStatus.PENDING))
+        seedExec(backing, task.id, "list_weather", ToolExecState.FAILED)
+        val loop = loopOf(
+            lying,
+            ProviderScript(resp("", listOf(call("c1", "list_weather"))), resp("结束")),
+            listOf(countingTool("list_weather")),
+        )
+
+        val out = loop.run(task.id)
+        assertTrue(out is RunOutcome.Completed)
+        assertEquals("认领不可信就不能执行", 0, countOf("list_weather"))
+        assertTrue(
+            "必须写清「无法确认执行意图」",
+            backing.steps(task.id).any { it.content.contains("无法确认执行意图") },
+        )
+    }
+
+    /** 首次执行、意图插入失败 —— 工具一次都不能执行。 */
+    @Test
+    fun `首次执行意图插入失败则不执行`() = runBlocking {
+        counts.clear()
+        val backing = InMemoryAgentStore()
+        val failing = object : AgentStore by backing {
+            override fun claimToolExecution(exec: ToolExecution): ToolExecution? =
+                throw IllegalStateException("磁盘只读")
+        }
+        val task = backing.create(AgentTask(id = "t-insert-fail", goal = "g", status = TaskStatus.PENDING))
+        val loop = loopOf(
+            failing,
+            ProviderScript(resp("", listOf(call("c1", "list_weather"))), resp("结束")),
+            listOf(countingTool("list_weather")),
+        )
+
+        loop.run(task.id)
+        assertEquals("意图插不进库就不能执行", 0, countOf("list_weather"))
+        assertTrue(backing.steps(task.id).any { it.content.contains("执行意图无法落库") })
+    }
+
+    /** 四种历史状态的重试/复用语义必须分开：只有 FAILED/CANCELLED 可重试，UNKNOWN 绝不。 */
+    @Test
+    fun `四种历史执行状态的重试语义`() = runBlocking {
+        suspend fun runWith(seed: ToolExecState): Pair<Int, ToolExecState> {
+            counts.clear()
+            val store = InMemoryAgentStore()
+            val task = store.create(AgentTask(id = "t-state-$seed", goal = "g", status = TaskStatus.PENDING))
+            seedExec(store, task.id, "list_weather", seed)
+            val loop = loopOf(
+                store,
+                ProviderScript(resp("", listOf(call("c1", "list_weather"))), resp("结束")),
+                listOf(countingTool("list_weather")),
+            )
+            loop.run(task.id)
+            return countOf("list_weather") to store.toolExecutions(task.id).last().state
+        }
+
+        // FAILED → 允许重试一次
+        val (failedRuns, failedState) = runWith(ToolExecState.FAILED)
+        assertEquals("FAILED 可重试", 1, failedRuns)
+        assertEquals(ToolExecState.SUCCEEDED, failedState)
+
+        // CANCELLED（从未开始）→ 允许重试
+        val (cancelledRuns, cancelledState) = runWith(ToolExecState.CANCELLED)
+        assertEquals("CANCELLED 可重试", 1, cancelledRuns)
+        assertEquals(ToolExecState.SUCCEEDED, cancelledState)
+
+        // UNKNOWN（可能已产生副作用）→ 绝不重试
+        val (unknownRuns, unknownState) = runWith(ToolExecState.UNKNOWN)
+        assertEquals("UNKNOWN 绝不重试", 0, unknownRuns)
+        assertEquals(ToolExecState.UNKNOWN, unknownState)
+
+        // SUCCEEDED → 复用结果，不执行
+        val (successRuns, successState) = runWith(ToolExecState.SUCCEEDED)
+        assertEquals("SUCCEEDED 直接复用", 0, successRuns)
+        assertEquals(ToolExecState.SUCCEEDED, successState)
+    }
+
+    // ---------------------------------------------------------------- 最终结果必须含失败/阻断
+
+    /** 前置失败、下游 BLOCKED，模型随后收尾：最终结果必须把这两类都列出来。 */
+    @Test
+    fun `最终结果必须列出失败与被阻断步骤`() = runBlocking {
+        counts.clear()
+        val store = InMemoryAgentStore()
+        val tools = listOf(
+            countingTool("list_weather", ok = false),
+            countingTool("create_reminder", Risk.WRITE_LOCAL, "reminder"),
+        )
+        val plan = planJson(
+            step("查天气", "list_weather"),
+            step("建提醒", "create_reminder", listOf("查天气")),
+        )
+        val loop = loopOf(
+            store,
+            ProviderScript(resp("", listOf(call("c1", "list_weather"))), resp("尽力了")),
+            tools,
+            plan,
+        )
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1")
+            as AgentLoop.StartOutcome.Planned
+        val out = loop.confirmPlan(planned.task.id)
+        assertTrue(out is RunOutcome.Completed)
+
+        val result = (out as RunOutcome.Completed).task.result
+        assertTrue("结果必须写失败步骤：$result", result.contains("失败 1 步"))
+        assertTrue("失败步骤要带原因：$result", result.contains("查天气"))
+        assertTrue("结果必须写被阻断步骤：$result", result.contains("被阻断 1 步"))
+        assertTrue("被阻断步骤要点名：$result", result.contains("建提醒"))
+
+        // 进度记录与最终结果同口径
+        val progress = loop.progressSummary(planned.task.id)
+        assertNotNull(progress)
+        assertTrue("进度记录也必须包含被阻断步骤：$progress", progress!!.contains("被阻断 1 步"))
+    }
+
+    // ---------------------------------------------------------------- 执行资格（真并发）
+
+    /** 真的两个协程同时抢同一个任务：只有一个取得执行资格，另一个立刻 AlreadyActive。 */
+    @Test
+    fun `并行入口只有一个取得执行资格`() = runBlocking {
+        counts.clear()
+        val store = InMemoryAgentStore()
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val slowTool = tool("list_courier") { _ ->
+            counts.merge("list_courier", 1) { a, b -> a + b }
+            started.complete(Unit)
+            release.await()
+            ToolResult.ok("查到了")
+        }
+        val loop = loopOf(
+            store,
+            ProviderScript(resp("", listOf(call("c1", "list_courier"))), resp("查到了")),
+            listOf(slowTool),
+        )
+        val task = store.create(AgentTask(id = "t-race", goal = "g", status = TaskStatus.PENDING))
+
+        val first = async { loop.run(task.id) }
+        withTimeout(5_000) { started.await() }
+        // 第一个循环正卡在工具里（真的在执行），第二个入口此刻必须被拒绝
+        val second = async { loop.run(task.id) }
+        val secondOutcome = withTimeout(5_000) { second.await() }
+        assertTrue("第二个入口必须立刻 AlreadyActive，实际 $secondOutcome", secondOutcome is RunOutcome.AlreadyActive)
+
+        release.complete(Unit)
+        val firstOutcome = withTimeout(5_000) { first.await() }
+        assertTrue(firstOutcome is RunOutcome.Completed)
+        assertEquals("工具只执行一次", 1, countOf("list_courier"))
+        assertFalse("执行结束必须释放执行资格", "t-race" in AgentCoordinator.executingTasks())
+    }
+
+    /** 任务完成 / 取消 / 从未开始（PAUSED）之后，重复入口的行为都要正常，且资格必须已释放。 */
+    @Test
+    fun `终态与暂停任务的重复入口行为`() = runBlocking {
+        counts.clear()
+        val store = InMemoryAgentStore()
+        val loop = loopOf(
+            store,
+            ProviderScript(resp("", listOf(call("c1", "list_courier"))), resp("查到了")),
+            listOf(countingTool("list_courier")),
+        )
+
+        // 1) 正常跑完 → 再 run 一次只能是"已完成"，不重复执行
+        val done = store.create(AgentTask(id = "t-done", goal = "g", status = TaskStatus.PENDING))
+        assertTrue(loop.run(done.id) is RunOutcome.Completed)
+        assertEquals(1, countOf("list_courier"))
+        assertTrue("已完成任务再跑不重复执行", loop.run(done.id) is RunOutcome.Completed)
+        assertEquals(1, countOf("list_courier"))
+        assertFalse("t-done" in AgentCoordinator.executingTasks())
+
+        // 2) 取消后 → 再 run 得到 Cancelled，不执行任何工具
+        val cancelled = store.create(AgentTask(id = "t-cancel", goal = "g", status = TaskStatus.PENDING))
+        loop.cancel(cancelled.id, "不做了")
+        assertTrue(loop.run(cancelled.id) is RunOutcome.Cancelled)
+        assertEquals("取消后不得执行", 1, countOf("list_courier"))
+        assertFalse("t-cancel" in AgentCoordinator.executingTasks())
+
+        // 3) 暂停（未开始）→ 可以继续执行
+        val paused = store.create(AgentTask(id = "t-paused", goal = "g", status = TaskStatus.PAUSED))
+        assertTrue(loop.run(paused.id) is RunOutcome.Completed)
+        assertEquals(2, countOf("list_courier"))
+        assertFalse("t-paused" in AgentCoordinator.executingTasks())
+    }
+
+    // ---------------------------------------------------------------- 空步骤计划
+
+    /** 有计划记录但步骤为空：任何状态都不能绕过门禁执行工具。 */
+    @Test
+    fun `空步骤计划的不同状态都不能执行工具`() = runBlocking {
+        data class Case(val status: PlanStatus, val expectText: String)
+        val cases = listOf(
+            Case(PlanStatus.DRAFT, "计划还没确认"),
+            Case(PlanStatus.WAITING_INFO, "待补充的信息"),
+            Case(PlanStatus.ACTIVE, "没有任何步骤"),
+            Case(PlanStatus.DONE, "计划已结束"),
+        )
+        for (case in cases) {
+            counts.clear()
+            val store = InMemoryAgentStore()
+            val task = store.create(
+                AgentTask(id = "t-empty-${case.status}", goal = "g", status = TaskStatus.PAUSED)
+            )
+            store.setPlan(
+                task.id,
+                AgentPlan(goal = "g", steps = emptyList(), status = case.status),
+            )
+            val loop = loopOf(
+                store,
+                ProviderScript(resp("", listOf(call("c1", "list_courier"))), resp("结束")),
+                listOf(countingTool("list_courier")),
+            )
+
+            loop.run(task.id)
+            assertEquals("${case.status} 的空计划不得执行工具", 0, countOf("list_courier"))
+            assertTrue(
+                "${case.status} 要留下可读记录，实际：" +
+                    store.steps(task.id).joinToString(" | ") { it.content },
+                store.steps(task.id).any { it.content.contains(case.expectText) },
+            )
+        }
     }
 
     // ---------------------------------------------------------------- 幂等状态语义
