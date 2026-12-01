@@ -1,16 +1,21 @@
 package me.rerere.rikkahub.ui.activity
 
-import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.zhuli.core.CapturePrefs
 import com.zhuli.core.InboxDatabase
 import com.zhuli.core.InboxRecord
+import me.rerere.rikkahub.RouteActivity
+import me.rerere.rikkahub.share.ResolvedSharePayload
+import me.rerere.rikkahub.share.readResolvedSharePayload
 import me.rerere.rikkahub.share.RawSharePayload
 import me.rerere.rikkahub.share.toRawSharePayload
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -19,34 +24,57 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 /**
- * 批次5 D2/D3：分享入口 → 收件箱 的真实链路（Robolectric + 真实 SQLite）。
+ * 批次5 补强：分享入口的**真实生命周期**与启动链路（Robolectric + 真实 SQLite）。
  *
- * 用真实 Activity 驱动，而不是直接调 ShareIntake：
- * 要证明的是"从 Intent 进来就已经入库"，包括第二次分享走 `onNewIntent` 的那条路。
- * 断言一律回读数据库，不看返回值。
+ * 与上一版的区别：上一版直接调 `handleShare()` 冒充第二次分享；
+ * 这里用 `ActivityController.newIntent()`，走的是系统真正调用 `onNewIntent()` 的那条路径。
+ *
+ * 同时验证「打开聊天」这件事本身：不只是入库成功，而是**确实向 RouteActivity 发出了带内容的 Intent**
+ * （含原始正文、附件授权 flags 与 ClipData）。
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = com.zhuli.testutil.PlainTestApp::class)
 class ShareEntryActivityTest {
 
     private lateinit var ctx: Context
-    private lateinit var db: InboxDatabase
+    private lateinit var app: Application
+
+    /**
+     * **惰性打开**：Robolectric 的 SQLite 在"两个 helper 同时建表"时会抛
+     * `table inbox already exists`。测试里如果 setUp 就先开一个连接，
+     * 后台的 ShareIntake 再开一个，就会撞上这个假失败（真机 SQLite 有文件锁，不会）。
+     * 所以测试侧等首次写入完成后再打开，并带重试。
+     */
+    private var dbRef: InboxDatabase? = null
+
+    private fun db(): InboxDatabase = dbRef ?: openDbWithRetry().also { dbRef = it }
+
+    private fun openDbWithRetry(): InboxDatabase {
+        repeat(20) {
+            runCatching { return InboxDatabase(ctx) }
+            Thread.sleep(80)
+        }
+        return InboxDatabase(ctx)
+    }
 
     @Before
     fun setUp() {
         ctx = ApplicationProvider.getApplicationContext()
+        app = ctx as Application
         ctx.deleteDatabase("zhuli_inbox.db")
-        db = InboxDatabase(ctx)
         CapturePrefs.setEnabled(ctx, true)
-        CapturePrefs.setAutoExtract(ctx, false) // 只想看"入库"，不让流水线抢在断言前改字段
+        CapturePrefs.setAutoExtract(ctx, false) // 只看入库，不让流水线抢在断言前改字段
+        shadowOf(app).clearNextStartedActivities()
     }
 
     @After
     fun tearDown() {
-        try { db.close() } catch (_: Throwable) {}
+        try { dbRef?.close() } catch (_: Throwable) {}
+        dbRef = null
         ctx.deleteDatabase("zhuli_inbox.db")
     }
 
@@ -56,66 +84,147 @@ class ShareEntryActivityTest {
         if (subject != null) putExtra(Intent.EXTRA_SUBJECT, subject)
     }
 
-    /** 后台线程写库，断言必须等它落盘。 */
-    private fun awaitText(part: String, timeoutMs: Long = 5_000): InboxRecord? {
+    /** 后台 IO + 主线程协程都要推进，否则断言会跑在入库之前。 */
+    private fun pump(times: Int = 12) {
+        repeat(times) {
+            shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(20)
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    /** 等"打开聊天"真正发生（IO 解析 + 主线程启动都要推进）。 */
+    private fun awaitStartedActivity(timeoutMs: Long = 5_000): Intent? {
         val end = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < end) {
-            db.recent(50).firstOrNull { it.text.contains(part) }?.let { return it }
+            shadowOf(Looper.getMainLooper()).idle()
+            shadowOf(app).nextStartedActivity?.let { return it }
             Thread.sleep(40)
         }
         return null
     }
 
+    private fun awaitText(part: String, timeoutMs: Long = 5_000): InboxRecord? {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            shadowOf(Looper.getMainLooper()).idle()
+            db().recent(50).firstOrNull { it.text.contains(part) }?.let { return it }
+            Thread.sleep(40)
+        }
+        return null
+    }
+
+    // ---------------------------------------------------------------- 真实生命周期
+
     @Test
-    fun `首次分享落进收件箱 正文原样保留`() {
-        val intent = send("首次分享 CaseA https://example.com/a?token=abcdefghijk", "标题A")
+    fun `首次启动收到分享：入库并打开聊天`() {
+        val intent = send("首次 CaseA https://example.com/a?token=abcdefghijk", "标题A")
         Robolectric.buildActivity(ShareWithCharacterActivity::class.java, intent).setup()
+        pump()
 
         val row = awaitText("CaseA")
         assertNotNull("分享没有入库", row)
-        assertEquals("来源应为链接条目", InboxRecord.SOURCE_LINK, row!!.source)
+        assertEquals(InboxRecord.SOURCE_LINK, row!!.source)
         assertTrue("URL 必须留在正文里", row.text.contains("example.com"))
         assertEquals("标题要落库", "标题A", row.title)
+
+        val routed = awaitStartedActivity()
+        assertNotNull("没有向聊天页发起启动", routed)
+        assertEquals(RouteActivity::class.java.name, routed!!.component?.className)
+        val payload: ResolvedSharePayload? = routed.readResolvedSharePayload()
+        assertNotNull("启动参数里没有分享内容", payload)
+        assertTrue("聊天侧必须拿到原始正文（含 URL）", payload!!.text.contains("example.com"))
     }
 
     @Test
-    fun `第二次分享走 onNewIntent 也能入库`() {
+    fun `Activity 存活时收到第二个 Intent：onNewIntent 真的被调用`() {
         val first = send("第一条 CaseB")
         val controller = Robolectric.buildActivity(ShareWithCharacterActivity::class.java, first).setup()
-        val activity = controller.get()
+        pump()
+        assertNotNull(awaitText("CaseB"))
 
-        // 模拟"Activity 还在，又收到一次分享"
         val second = send("第二条 CaseC")
-        activity.handleShare(second)
+        controller.newIntent(second) // ← 系统路径，不是直接调 handleShare
+        pump()
 
-        assertNotNull("第一条没入库", awaitText("CaseB"))
-        assertNotNull("第二条没入库（onNewIntent 路径断了）", awaitText("CaseC"))
-        assertEquals(2, db.recent(20).count { it.text.contains("Case") })
+        val activity = controller.get()
+        assertEquals("setIntent 必须生效，否则后续读到旧 Intent", second, activity.intent)
+        assertTrue("新 Intent 应被标记为已处理", activity.intent.getBooleanExtra(EXTRA_SHARE_HANDLED, false))
+
+        assertNotNull("第二条没入库", awaitText("CaseC"))
+        assertEquals(2, db().recent(20).count { it.text.contains("Case") })
     }
 
     @Test
-    fun `同一个 Intent 被重复投递时不会重复入库`() {
-        val intent = send("重复投递 CaseD")
-        val controller = Robolectric.buildActivity(ShareWithCharacterActivity::class.java, intent).setup()
-        val activity = controller.get()
+    fun `连续三次分享：三份都入库`() {
+        val c = Robolectric.buildActivity(ShareWithCharacterActivity::class.java, send("三连 Case1")).setup()
+        pump()
+        c.newIntent(send("三连 Case2")); pump()
+        c.newIntent(send("三连 Case3")); pump()
 
-        activity.handleShare(intent)
-        activity.handleShare(intent)
+        for (n in 1..3) {
+            assertNotNull("第 $n 条没入库", awaitText("Case$n"))
+        }
+        assertEquals(3, db().recent(20).count { it.text.contains("三连") })
+    }
+
+    @Test
+    fun `同一个 Intent 重复投递不会重复入库`() {
+        val intent = send("重复 CaseD")
+        val controller = Robolectric.buildActivity(ShareWithCharacterActivity::class.java, intent).setup()
+        pump()
+
+        controller.newIntent(intent) // 同一个 Intent 再来一次
+        pump()
+        Thread.sleep(200)
+        pump()
 
         assertNotNull(awaitText("CaseD"))
-        Thread.sleep(300) // 给重复入库留出可能的时间窗
-        assertEquals("同一 Intent 只能入库一次", 1, db.recent(20).count { it.text.contains("CaseD") })
+        assertEquals("同一 Intent 只能入库一次", 1, db().recent(20).count { it.text.contains("CaseD") })
     }
 
     @Test
-    fun `没有正文也没有标题时不入库`() {
-        val intent = Intent(Intent.ACTION_SEND).apply { type = "text/plain" }
+    fun `附件授权 flags 与 ClipData 会跟到聊天页`() {
+        val intent = send("带授权 CaseF").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = android.content.ClipData.newRawUri(
+                "f", android.net.Uri.parse("content://media/external/images/media/9"),
+            )
+        }
         Robolectric.buildActivity(ShareWithCharacterActivity::class.java, intent).setup()
-        Thread.sleep(300)
-        assertEquals(0, db.recent(20).size)
+        pump()
+
+        assertNotNull("带授权的分享也必须先入库", awaitText("带授权 CaseF"))
+        val routed = awaitStartedActivity()
+        assertNotNull("带 ClipData 的分享没有打开聊天", routed)
+        assertTrue(
+            "必须带 FLAG_GRANT_READ_URI_PERMISSION，否则聊天侧读不到附件",
+            routed!!.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0,
+        )
+        assertNotNull("ClipData 不能丢", routed.clipData)
     }
 
-    // ---------------------------------------------------------------- ShareEntry 本身
+    @Test
+    fun `没有正文也没有标题时不入库也不启动聊天`() {
+        val intent = Intent(Intent.ACTION_SEND).apply { type = "text/plain" }
+        Robolectric.buildActivity(ShareWithCharacterActivity::class.java, intent).setup()
+        pump()
+        assertEquals(0, db().recent(20).size)
+        assertNull("空分享不该打开聊天", awaitStartedActivity(800))
+    }
+
+    // ---------------------------------------------------------------- 首次安装 / 纯函数
+
+    @Test
+    fun `首次安装后第一次分享也能入库`() {
+        // setUp 已删除并重建数据库 = 首次安装的库状态
+        val intent = send("首装首次 CaseG")
+        Robolectric.buildActivity(ShareWithCharacterActivity::class.java, intent).setup()
+        pump()
+        val row = awaitText("CaseG")
+        assertNotNull("首次安装后的第一次分享丢了", row)
+        assertEquals(InboxRecord.SOURCE_SHARE, row!!.source)
+    }
 
     @Test
     fun `入库正文优先原文 原文为空才用标题`() {
@@ -125,24 +234,31 @@ class ShareEntryActivityTest {
     }
 
     @Test
-    fun `普通 Activity 也能走统一入库入口`() {
-        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
-        val raw = send("入口自检 CaseE", "标题E").toRawSharePayload()
-        val result = ShareEntry.ingest(activity, raw)
-        assertNotNull("应该有入库结果", result)
-        val row = db.recent(10).firstOrNull()
+    fun `拿不到来源时不伪造`() {
+        val intent = send("来源自检 CaseH", "标题H")
+        Robolectric.buildActivity(ShareWithCharacterActivity::class.java, intent).setup()
+        pump()
+        val row = awaitText("CaseH")
         assertNotNull(row)
-        assertEquals("入口自检 CaseE", row!!.text)
-        assertEquals("标题E", row.title)
-        // 拿不到来源时不能伪造包名
-        assertEquals("", row.packageName)
+        assertEquals("", row!!.packageName)
         assertEquals("分享", row.appLabel)
     }
 
     @Test
-    fun `空内容走统一入口返回 null 且不写库`() {
-        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+    fun `最新性闸门只放行最后一次`() {
+        val gate = ShareUpdateGate()
+        val a = gate.next()
+        assertTrue(gate.isLatest(a))
+        val b = gate.next()
+        assertFalse("旧的分享不能覆盖新的", gate.isLatest(a))
+        assertTrue(gate.isLatest(b))
+    }
+
+    @Test
+    fun `统一入口对空内容返回 null 且不写库`() {
+        val activity = Robolectric.buildActivity(android.app.Activity::class.java).setup().get()
         assertNull(ShareEntry.ingest(activity, RawSharePayload()))
-        assertEquals(0, db.recent(10).size)
+        assertEquals(0, db().recent(10).size)
+        assertFalse(activity.isFinishing)
     }
 }
