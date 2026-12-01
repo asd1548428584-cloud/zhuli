@@ -35,6 +35,9 @@ object ShareIntake {
     /** 分享条目的来源显示名（收件箱 / 处理记录里用）。 */
     const val SOURCE_LABEL = "分享"
 
+    /** 规范化 / 计数共用的 URL 片段（到空白为止；尾部标点留给 LinkExtractor 自己剥）。 */
+    private val URL_RE = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
+
     private val io = Executors.newSingleThreadExecutor { r ->
         Thread(r, "zhuli-share").apply { isDaemon = true }
     }
@@ -65,12 +68,53 @@ object ShareIntake {
      * 超长内容会"每次分享都像新的"，同一篇长文能被重复记很多条。
      * 截断点回退到最近的空白，避免把 URL 或英文单词切一半。
      */
+    /**
+     * 规范化：去首尾空白 + 截断到 [MAX_TEXT]。
+     *
+     * **去重与入库必须用同一个返回值**：以前去重按截断后的串比、入库却按未截断的原文存，
+     * 超长内容会"每次分享都像新的"，同一篇长文能被重复记很多条。
+     *
+     * 截断规则（批次5 边界修复）：
+     * - 先把文本切成「URL / 非 URL」两类片段，逐段填充；
+     * - **URL 只在完整放得下时才收**，放不下就整条丢弃 —— 绝不截半截链接：
+     *   `https://a.com/very/long` 被拦腰切成 `https://a.com/ver` 存进库，
+     *   用户点开是 404，比不存更糟；
+     * - 普通文字按字符截断（中文长段落没有空白，回退空白对它们没意义）；
+     * - 丢弃一条超长 URL 后**继续**处理后面的内容，其余完整内容不受影响。
+     */
     fun normalize(raw: String): String {
         val t = raw.trim()
         if (t.length <= MAX_TEXT) return t
-        val ws = t.lastIndexOf(' ', MAX_TEXT)
-        val cut = if (ws > MAX_TEXT / 2) ws else MAX_TEXT
-        return t.substring(0, cut).trim()
+
+        val sb = StringBuilder(MAX_TEXT)
+        var dropped = 0
+        var i = 0
+        while (i < t.length && sb.length < MAX_TEXT) {
+            val m = URL_RE.find(t, i)
+            val urlStart = m?.range?.first ?: t.length
+
+            // 1) URL 之前的普通文字：能放多少放多少，放不下就到此为止
+            if (urlStart > i) {
+                val gap = t.substring(i, urlStart)
+                val remain = MAX_TEXT - sb.length
+                if (gap.length <= remain) sb.append(gap) else { sb.append(gap, 0, remain); break }
+            }
+            if (m == null) break
+
+            // 2) URL 片段：整条放得下才收，否则丢弃并继续后面的内容
+            val url = m.value
+            val remain = MAX_TEXT - sb.length
+            if (url.length <= remain) {
+                sb.append(url)
+            } else {
+                dropped++
+            }
+            i = m.range.last + 1
+        }
+        if (dropped > 0) {
+            Log.i(TAG, "normalize: dropped $dropped over-long url(s) to avoid saving broken links")
+        }
+        return sb.toString().trim()
     }
 
     /**
@@ -90,7 +134,14 @@ object ShareIntake {
     ): Result {
         val app = ctx.applicationContext
         val text = normalize(rawText)
-        if (text.isBlank()) return Result.Skipped("没有可保存的文字（只有图片或空内容）")
+        // 只有一条超过上限的链接时，规范化会把整条丢掉 —— 这跟"没分享文字"不是一回事，要说清楚
+        if (text.isBlank()) {
+            val tooLong = rawText.isNotBlank() && URL_RE.containsMatchIn(rawText)
+            return Result.Skipped(
+                if (tooLong) "分享内容只有超长链接（超过 $MAX_TEXT 字上限），已整条丢弃，未保存半截链接"
+                else "没有可保存的文字（只有图片或空内容）"
+            )
+        }
         if (!CapturePrefs.enabled(app)) return Result.Skipped("采集总开关已关闭")
 
         val db = try {
@@ -218,6 +269,5 @@ object ShareIntake {
         }.getOrDefault("")
     }
 
-    private fun countUrls(text: String): Int =
-        Regex("https?://[^\\s\"<>\\\\]+", RegexOption.IGNORE_CASE).findAll(text).count()
+    private fun countUrls(text: String): Int = URL_RE.findAll(text).count()
 }

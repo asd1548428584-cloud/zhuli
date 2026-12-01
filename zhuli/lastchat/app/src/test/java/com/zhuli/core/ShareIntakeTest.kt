@@ -202,15 +202,80 @@ class ShareIntakeTest {
         assertEquals(1, rows().size)
     }
 
+    // ---------------------------------------------------------------- 批次5 边界：超长 URL
+
     @Test
-    fun `截断点回退到空白 不会把 URL 切成半截`() {
-        // 前面铺满短词（含大量空白），把一条长 URL 放到上限附近：
-        // 直接按 4000 硬切会把 URL 拦腰截断，回退到最近的空白才能保住 URL 完整。
+    fun `放不下的 URL 整条丢弃 不留半截链接`() {
+        // 前面铺满短词，把一条长 URL 顶到上限附近：硬切会切出半截链接，只能整条丢
         val text = "x ".repeat(1_990) + "https://example.com/" + "a".repeat(300)
         assertTrue("前提：确实超长", text.length > ShareIntake.MAX_TEXT)
         val out = ShareIntake.normalize(text)
         assertTrue("不能超过上限", out.length <= ShareIntake.MAX_TEXT)
-        assertTrue("被截断就该整条丢掉，不能留半截 URL，实际结尾：${out.takeLast(24)}", !out.contains("http"))
+        assertTrue("不能留半截 URL，实际结尾：${out.takeLast(24)}", !out.contains("http"))
+    }
+
+    @Test
+    fun `单条超过上限的 URL 不会被截断保存`() {
+        val url = "https://example.com/" + "a".repeat(ShareIntake.MAX_TEXT + 200)
+        val out = ShareIntake.normalize(url)
+        assertEquals("整条丢弃后什么都不剩", "", out)
+
+        val r = ShareIntake.ingest(ctx, url)
+        assertTrue("应明确跳过，实际 $r", r is ShareIntake.Result.Skipped)
+        assertTrue(
+            "原因要写清是超长链接，实际：${(r as ShareIntake.Result.Skipped).why}",
+            r.why.contains("超长链接"),
+        )
+        assertEquals("不能往里写半截链接", 0, rows().size)
+    }
+
+    @Test
+    fun `普通文字后面的超长 URL 只丢链接 文字保留`() {
+        val text = "这段话要保留下来 " + "https://example.com/" + "b".repeat(ShareIntake.MAX_TEXT)
+        val out = ShareIntake.normalize(text)
+        assertTrue("文字必须留下", out.startsWith("这段话要保留下来"))
+        assertTrue("超长链接不能留半截", !out.contains("http"))
+        assertTrue("不能超过上限", out.length <= ShareIntake.MAX_TEXT)
+    }
+
+    @Test
+    fun `多条 URL 中一条超长 不影响另一条完整保存`() {
+        val longUrl = "https://long.example.com/" + "c".repeat(ShareIntake.MAX_TEXT)
+        val okUrl = "https://ok.example.com/p?id=1"
+        val text = "$longUrl 中间这段说明要保留 $okUrl"
+        val out = ShareIntake.normalize(text)
+        assertTrue("超长的那条不能留残片", !out.contains("long.example.com"))
+        assertTrue("正常的那条必须完整保留", out.contains(okUrl))
+        assertTrue("中间的说明也要在", out.contains("中间这段说明要保留"))
+        assertTrue("不能超过上限", out.length <= ShareIntake.MAX_TEXT)
+    }
+
+    @Test
+    fun `含超长链接的分享重复提交仍然去重`() {
+        val text = "共享这段说明 " + "https://example.com/" + "d".repeat(ShareIntake.MAX_TEXT)
+        val first = ShareIntake.ingest(ctx, text)
+        assertTrue("第一次应入库，实际 $first", first is ShareIntake.Result.Text)
+        val second = ShareIntake.ingest(ctx, text)
+        assertTrue("规范化结果一致就必须判重，实际 $second", second is ShareIntake.Result.Duplicate)
+        assertEquals(1, rows().size)
+    }
+
+    @Test
+    fun `入库内容一律不超过上限`() {
+        val cases = listOf(
+            "啊".repeat(ShareIntake.MAX_TEXT + 800),
+            "长文 ".repeat(2_000),
+            "x ".repeat(1_990) + "https://example.com/" + "e".repeat(400),
+        )
+        for (c in cases) {
+            val r = ShareIntake.ingest(ctx, c)
+            assertTrue("应入库，实际 $r", r is ShareIntake.Result.Text)
+        }
+        val all = rows()
+        assertEquals(cases.size, all.size)
+        for (rec in all) {
+            assertTrue("入库长度 ${rec.text.length} 超过上限", rec.text.length <= ShareIntake.MAX_TEXT)
+        }
     }
 
     @Test
