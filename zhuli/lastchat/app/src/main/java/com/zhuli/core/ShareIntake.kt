@@ -189,7 +189,11 @@ object ShareIntake {
                 val urls = countUrls(text)
                 val sensitive = runCatching { LinkExtractor.isSensitive(text) }.getOrDefault(false)
                 // handle 的 insert 是同步的，抓取在它自己的线程里跑，这里拿到时条目已经在库里
-                LinkExtractor.handle(app, text, onToast = { msg -> Log.i(TAG, "link: $msg") }, pkg = pkg, label = shownLabel)
+                LinkExtractor.handle(
+                    app, text,
+                    onToast = { msg -> Log.i(TAG, "link: $msg") },
+                    pkg = pkg, label = shownLabel, title = subject,
+                )
                 CapturePrefs.recordInserted(app, pkg, shownLabel, subject.trim().ifBlank { "链接" }, text.take(40))
                 return Result.Link(urls = urls, sensitive = sensitive)
             }

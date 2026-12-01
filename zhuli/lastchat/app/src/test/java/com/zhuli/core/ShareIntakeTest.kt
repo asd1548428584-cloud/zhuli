@@ -287,6 +287,32 @@ class ShareIntakeTest {
         assertEquals(2, rows().size)
     }
 
+    // ---------------------------------------------------------------- 批次5 D2：原始正文与链接分流
+
+    @Test
+    fun `普通网页链接进 LinkExtractor 且 URL 不丢`() {
+        // 用回环地址：既走 LinkExtractor 的真实代码路径，又不会真的访问外网
+        val url = "http://127.0.0.1:9/article?x=1"
+        val text = "看看这个 $url 挺有意思"
+        val r = ShareIntake.ingest(ctx, text)
+        assertTrue("应判为链接分享，实际 $r", r is ShareIntake.Result.Link)
+
+        val rec = rows().first()
+        assertEquals(InboxRecord.SOURCE_LINK, rec.source)
+        assertTrue("url 列要留下链接", rec.url.contains("127.0.0.1:9/article"))
+        assertTrue("原始描述文字也必须保留", rec.text.contains("挺有意思"))
+    }
+
+    @Test
+    fun `正文里的 URL 不会被解析层删掉`() {
+        val url = "https://www.bilibili.com/video/BV1xx411c7mD"
+        val text = "分享 $url 这个视频"
+        ShareIntake.ingest(ctx, text)
+        val rec = rows().first()
+        assertTrue("正文必须逐字保留，实际：${rec.text}", rec.text.contains(url))
+        assertTrue("描述也要在", rec.text.contains("这个视频"))
+    }
+
     // ---------------------------------------------------------------- 批次5 修复：来源
 
     @Test

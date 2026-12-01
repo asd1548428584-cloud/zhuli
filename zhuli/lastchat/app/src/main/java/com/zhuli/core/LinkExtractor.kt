@@ -46,6 +46,8 @@ object LinkExtractor {
         /** 批次5：分享来源包名/名称。拿不到就传空串 —— 不伪造来源。 */
         pkg: String = "",
         label: String = "",
+        /** 批次5：分享方给的标题（EXTRA_SUBJECT）；为空时用固定的「链接」。 */
+        title: String = "",
     ) {
         val m = URL_RE.matcher(rawText)
         // 注意：不要在循环外先调 find()——会把游标推过第一条，循环里就再也收不到它了
@@ -60,7 +62,7 @@ object LinkExtractor {
             source = InboxRecord.SOURCE_LINK,
             packageName = pkg,
             appLabel = label,
-            title = "链接",
+            title = title.trim().ifBlank { "链接" },
             text = rawText.trim(),
             receivedAt = System.currentTimeMillis(),
             pendingExtract = 1,

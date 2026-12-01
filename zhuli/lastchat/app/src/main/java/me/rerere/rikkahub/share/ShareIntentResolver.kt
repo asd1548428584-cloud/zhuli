@@ -6,27 +6,18 @@ import androidx.core.net.toUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
-import me.rerere.common.platform.PlatformHttpClient
-import me.rerere.common.platform.PlatformHttpRequest
-import me.rerere.common.text.unescapeHtml
-import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.repository.ChatAttachmentManager
 import me.rerere.rikkahub.utils.JsonInstant
-import me.rerere.rikkahub.utils.createChatTextFile
 import me.rerere.rikkahub.utils.getFileMimeType
 import me.rerere.rikkahub.utils.getFileNameFromUri
-import me.rerere.search.SearchService
 
 private const val TAG = "ShareIntentResolver"
-private const val MAX_SHARED_WEBPAGE_CHARS = 16_000
+
 private const val SHARE_PERMISSION_FLAGS =
     Intent.FLAG_GRANT_READ_URI_PERMISSION or
         Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
         Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
         Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
-private val SHARED_URL_REGEX = Regex("""(?i)\b((?:https?://|www\.)[^\s<>()]+)""")
 
 internal const val EXTRA_RESOLVED_SHARE_PAYLOAD = "me.rerere.rikkahub.extra.RESOLVED_SHARE_PAYLOAD"
 
@@ -62,18 +53,6 @@ internal data class RawSharePayload(
         return text.isNotBlank() || !subject.isNullOrBlank() || streamUris.isNotEmpty()
     }
 }
-
-private data class SharedUrlMatch(
-    val raw: String,
-    val normalized: String,
-)
-
-private data class ScrapedWebsiteContent(
-    val url: String,
-    val title: String?,
-    val description: String?,
-    val content: String,
-)
 
 internal fun buildRawSharePayload(
     text: String?,
@@ -163,35 +142,40 @@ internal fun Intent?.toRawSharePayload(): RawSharePayload {
     )
 }
 
+/**
+ * 解析用户主动分享的内容：**复制附件 + 原样保留正文**，不做任何网络请求。
+ *
+ * 批次5 D1/D2 修复说明：
+ * 这里原来会调用 `scrapeWebsiteShare()`，对分享文本里的第一个 URL 直接发起 HTTP GET
+ * （或走配置的第三方 scraper），然后把该 URL 从正文里 `replace` 掉、把抓取结果挂成 markdown 附件。
+ * 后果有两个，都是实测确认过的：
+ *
+ * 1. **隐私**：抓取发生在 `LinkExtractor` 的敏感链接判定之前 —— 带 `token`/`auth` 的私有链接
+ *    会被提前发出去，"敏感链接只存不抓"的规则形同虚设；
+ * 2. **功能**：URL 被从正文里删掉，导致（a）B 站等视频链接无法被 `VideoLinks` 识别，
+ *    （b）普通网页链接无法进入 `LinkExtractor`，（c）抓取失败时正文可能被清空，用户分享被静默丢弃。
+ *
+ * 现在这儿**只做本地操作**（复制附件、保留原始正文），网页抓取统一由
+ * `ShareIntake → LinkExtractor` 负责 —— 那里有 `PrivacyRouter` 闸门和敏感链接判定，
+ * 且全链路只抓一次。视频链接由 `VideoLinks` 识别，不进入网页抓取。
+ *
+ * 本函数保留 `settingsStore` / `httpClient` 之外的旧调用形态已被移除：不再有"解析期网络"这条路径。
+ */
 internal suspend fun resolveSharePayload(
     context: android.content.Context,
-    settingsStore: SettingsStore,
-    httpClient: PlatformHttpClient,
     rawSharePayload: RawSharePayload,
 ): ResolvedSharePayload = withContext(Dispatchers.IO) {
+    // 附件复制失败不能连累正文：逐个 try，失败的只是少一个附件
     val copiedAttachments = rawSharePayload.streamUris.mapNotNull { rawUri ->
-        context.copyShareAttachment(rawUri, rawSharePayload.mimeType)
+        runCatching { context.copyShareAttachment(rawUri, rawSharePayload.mimeType) }
+            .onFailure { android.util.Log.w(TAG, "copy share attachment failed: $rawUri", it) }
+            .getOrNull()
     }
-    val scrapedWebsiteAttachment = if (copiedAttachments.isEmpty()) {
-        scrapeWebsiteShare(context, settingsStore, httpClient, rawSharePayload)
-    } else {
-        null
-    }
-    val baseText = buildResolvedShareText(rawSharePayload.text, rawSharePayload.subject)
-
-    if (scrapedWebsiteAttachment == null) {
-        ResolvedSharePayload(
-            text = baseText,
-            mimeType = rawSharePayload.mimeType,
-            attachments = copiedAttachments
-        )
-    } else {
-        ResolvedSharePayload(
-            text = scrapedWebsiteAttachment.first,
-            mimeType = rawSharePayload.mimeType,
-            attachments = copiedAttachments + scrapedWebsiteAttachment.second
-        )
-    }
+    ResolvedSharePayload(
+        text = buildResolvedShareText(rawSharePayload.text, rawSharePayload.subject),
+        mimeType = rawSharePayload.mimeType,
+        attachments = copiedAttachments,
+    )
 }
 
 internal fun Intent.putResolvedSharePayload(payload: ResolvedSharePayload) {
@@ -228,222 +212,4 @@ private suspend fun android.content.Context.copyShareAttachment(
         fileName = getFileNameFromUri(sourceUri) ?: "file",
         mimeType = getFileMimeType(sourceUri) ?: fallbackMimeType
     )
-}
-
-private suspend fun scrapeWebsiteShare(
-    context: android.content.Context,
-    settingsStore: SettingsStore,
-    httpClient: PlatformHttpClient,
-    rawSharePayload: RawSharePayload,
-): Pair<String, ShareAttachment>? {
-    val sourceText = buildResolvedShareText(rawSharePayload.text, rawSharePayload.subject)
-    val sharedUrl = findSharedUrlMatch(sourceText) ?: return null
-    val scrapedPage = scrapeWebsiteContent(settingsStore, httpClient, sharedUrl.normalized) ?: return null
-    val cleanedText = sourceText
-        .replace(sharedUrl.raw, "")
-        .lineSequence()
-        .map(String::trim)
-        .filter(String::isNotBlank)
-        .joinToString("\n")
-    val fileName = buildSharedWebpageFileName(
-        title = scrapedPage.title,
-        url = scrapedPage.url
-    )
-    val localFile = context.createChatTextFile(
-        fileName = fileName,
-        content = buildSharedWebpageDocument(scrapedPage)
-    )
-    return cleanedText to ShareAttachment(
-        uri = localFile.toString(),
-        fileName = fileName,
-        mimeType = "text/markdown"
-    )
-}
-
-private suspend fun scrapeWebsiteContent(
-    settingsStore: SettingsStore,
-    httpClient: PlatformHttpClient,
-    url: String,
-): ScrapedWebsiteContent? {
-    val settings = settingsStore.settingsFlow.value
-    val selectedSearchOptions = settings.searchServices.getOrElse(
-        index = settings.searchServiceSelected,
-        defaultValue = { me.rerere.search.SearchServiceOptions.DEFAULT }
-    )
-    val searchService = SearchService.getService(selectedSearchOptions)
-
-    if (searchService.scrapingParameters != null) {
-        runCatching {
-            val scrapedResult = searchService.scrape(
-                params = kotlinx.serialization.json.buildJsonObject {
-                    put("url", url)
-                },
-                commonOptions = settings.searchCommonOptions,
-                serviceOptions = selectedSearchOptions,
-            ).getOrThrow()
-            scrapedResult.urls.firstOrNull { it.content.isNotBlank() }?.let { page ->
-                return ScrapedWebsiteContent(
-                    url = page.url,
-                    title = page.metadata?.title,
-                    description = page.metadata?.description,
-                    content = limitSharedWebpageContent(page.content)
-                )
-            }
-        }.onFailure {
-            android.util.Log.w(TAG, "Configured scraper failed for shared URL: $url", it)
-        }
-    }
-
-    return runCatching {
-        val response = httpClient.execute(
-            PlatformHttpRequest(
-                method = "GET",
-                url = url,
-                headers = mapOf(
-                    "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-                )
-            )
-        )
-        if (response.statusCode !in 200..299) return@runCatching null
-        val html = response.body.decodeToString()
-        val description = extractHtmlMetaContent(
-            html = html,
-            keys = setOf("description", "og:description"),
-        )
-        val textContent = extractReadableHtmlText(html)
-
-        if (textContent.isBlank()) {
-            null
-        } else {
-            ScrapedWebsiteContent(
-                url = url,
-                title = extractHtmlTitle(html),
-                description = description,
-                content = limitSharedWebpageContent(textContent)
-            )
-        }
-    }.getOrElse {
-        android.util.Log.w(TAG, "Fallback scrape failed for shared URL: $url", it)
-        null
-    }
-}
-
-internal fun extractHtmlTitle(html: String): String? {
-    return Regex("""(?is)<title[^>]*>(.*?)</title>""")
-        .find(html)
-        ?.groupValues
-        ?.getOrNull(1)
-        ?.cleanHtmlText()
-        ?.takeIf { it.isNotBlank() }
-}
-
-internal fun extractHtmlMetaContent(html: String, keys: Set<String>): String? {
-    val metaTagRegex = Regex("""(?is)<meta\b[^>]*>""")
-    return metaTagRegex.findAll(html)
-        .map { it.value }
-        .firstNotNullOfOrNull { tag ->
-            val name = tag.htmlAttribute("name")
-                ?: tag.htmlAttribute("property")
-                ?: return@firstNotNullOfOrNull null
-            if (name.lowercase() !in keys) return@firstNotNullOfOrNull null
-            tag.htmlAttribute("content")
-                ?.cleanHtmlText()
-                ?.takeIf { it.isNotBlank() }
-        }
-}
-
-internal fun extractReadableHtmlText(html: String): String {
-    val body = Regex("""(?is)<body\b[^>]*>(.*?)</body>""")
-        .find(html)
-        ?.groupValues
-        ?.getOrNull(1)
-        ?: html
-    return body
-        .replace(Regex("""(?is)<(script|style|noscript|svg)\b.*?</\1>"""), " ")
-        .replace(Regex("""(?is)</?(h[1-6]|p|li|pre|blockquote|br|div|section|article|main)\b[^>]*>"""), "\n")
-        .replace(Regex("""(?is)<[^>]+>"""), " ")
-        .cleanHtmlText()
-        .lineSequence()
-        .map(String::trim)
-        .filter(String::isNotBlank)
-        .joinToString("\n\n")
-}
-
-private fun String.htmlAttribute(name: String): String? {
-    val quoted = Regex("""(?is)\b${Regex.escape(name)}\s*=\s*(['"])(.*?)\1""")
-        .find(this)
-        ?.groupValues
-        ?.getOrNull(2)
-    if (quoted != null) return quoted
-
-    return Regex("""(?is)\b${Regex.escape(name)}\s*=\s*([^\s>]+)""")
-        .find(this)
-        ?.groupValues
-        ?.getOrNull(1)
-}
-
-private fun String.cleanHtmlText(): String {
-    return unescapeHtml()
-        .replace('\u00A0', ' ')
-        .replace(Regex("""[ \t\x0B\f\r]+"""), " ")
-        .trim()
-}
-
-private fun findSharedUrlMatch(text: String): SharedUrlMatch? {
-    val rawMatch = SHARED_URL_REGEX.find(text)?.groupValues?.getOrNull(1)
-        ?.trimEnd('.', ',', ';', ':', ')', ']', '>', '"', '\'')
-        ?.takeIf { it.isNotBlank() }
-        ?: return null
-    val normalized = if (
-        rawMatch.startsWith("http://", ignoreCase = true) ||
-        rawMatch.startsWith("https://", ignoreCase = true)
-    ) {
-        rawMatch
-    } else {
-        "https://$rawMatch"
-    }
-    return SharedUrlMatch(raw = rawMatch, normalized = normalized)
-}
-
-private fun buildSharedWebpageDocument(page: ScrapedWebsiteContent): String {
-    return buildString {
-        page.title?.let {
-            append("# ")
-            append(it)
-            append("\n\n")
-        }
-        append("Source: ")
-        append(page.url)
-        append("\n\n")
-        page.description?.let {
-            append(it)
-            append("\n\n")
-        }
-        append(page.content)
-    }.trim()
-}
-
-private fun buildSharedWebpageFileName(title: String?, url: String): String {
-    val host = Uri.parse(url).host
-        ?.replace(Regex("[^A-Za-z0-9]+"), "-")
-        ?.trim('-')
-        ?.lowercase()
-        ?.takeIf { it.isNotBlank() }
-        ?: "webpage"
-    val titlePart = title
-        ?.replace(Regex("[^A-Za-z0-9]+"), "-")
-        ?.trim('-')
-        ?.lowercase()
-        ?.take(24)
-        ?.takeIf { it.isNotBlank() }
-    val baseName = listOfNotNull("shared-page", host, titlePart).joinToString("-")
-    return "$baseName.md"
-}
-
-private fun limitSharedWebpageContent(content: String): String {
-    if (content.length <= MAX_SHARED_WEBPAGE_CHARS) {
-        return content
-    }
-    return content.take(MAX_SHARED_WEBPAGE_CHARS) +
-        "\n\n[Shared webpage content truncated by LastChat.]"
 }
