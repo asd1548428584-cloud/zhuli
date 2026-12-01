@@ -50,6 +50,18 @@ enum class PlanStatus {
 
     val runnable: Boolean get() = this == CONFIRMED || this == ACTIVE
     val terminal: Boolean get() = this == DONE || this == REJECTED || this == CANCELLED
+
+    /**
+     * 批次4：**计划门禁是否仍然生效**。
+     *
+     * CONFIRMED / ACTIVE / ADJUSTING 都表示「用户已经确认过这份计划，它仍是执行的依据」。
+     * ADJUSTING（某一步失败、正在等调整）**必须继续门禁** —— 否则失败之后剩余调用会被
+     * 当成"计划外调用"直接放行，越过依赖检查执行下游步骤（批次4 修复的 P1：
+     * 三个工具里第二个被拒，第三个不得越过依赖继续跑）。
+     *
+     * 与 [runnable] 的区别：runnable 只回答"能不能立刻执行"，不含调整中。
+     */
+    val gating: Boolean get() = this == CONFIRMED || this == ACTIVE || this == ADJUSTING
 }
 
 /** 计划中的一个子任务。 */

@@ -132,7 +132,8 @@ data class AgentTask(
  * ```
  *   PENDING ──► RUNNING ──► SUCCEEDED
  *      │            ├─────► FAILED
- *      │            └─────► UNKNOWN   （进程在执行中被杀，结果不可知）
+ *      │            ├─────► UNKNOWN   （进程在执行中被杀 / 超时 / 抛异常，结果不可知）
+ *      │            └─────► CANCELLED （取消发生在执行**之前**，没有副作用）
  *      └──────────────────► UNKNOWN   （还没开始就被杀：同样不重试，交给人判断）
  * ```
  *
@@ -141,7 +142,16 @@ data class AgentTask(
  * 让模型看到「上次结果未知」，由用户决定要不要再来一次。
  */
 enum class ToolExecState {
-    PENDING, RUNNING, SUCCEEDED, FAILED, UNKNOWN;
+    PENDING, RUNNING, SUCCEEDED, FAILED, UNKNOWN,
+
+    /**
+     * 批次4：**取消发生时这个调用还没开始执行**。
+     *
+     * 与 [UNKNOWN] 的区别很关键：UNKNOWN = 可能已经产生副作用，绝不能重试；
+     * CANCELLED = 一行代码都没跑过，没有副作用，之后的运行可以重新执行。
+     * 原来"取消失败"一律记 UNKNOWN，会让同一个调用之后**永远**不能执行。
+     */
+    CANCELLED;
 
     val done: Boolean get() = this == SUCCEEDED || this == FAILED
 

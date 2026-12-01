@@ -165,6 +165,16 @@ class PolicyEngine(
         return true
     }
 
+    /**
+     * 批次4：撤销一次具体授权。
+     *
+     * 用于「批准了、但最后被计划门禁/依赖检查拦住」的调用 —— 那次操作**没有执行**，
+     * 授权就不该留在内存里；否则模型之后重新生成同指纹的调用会绕过审批直接跑。
+     */
+    fun revoke(fingerprint: String) {
+        authorized.remove(fingerprint)
+    }
+
     fun roundActive(now: Long = clock()): Boolean = roundEndsAt > 0 && now < roundEndsAt
 
     fun grant(op: String) {

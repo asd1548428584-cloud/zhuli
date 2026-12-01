@@ -334,17 +334,23 @@ object PlanGate {
             TaskStatus.PAUSED -> plan.status
             else -> plan.status
         }
-        val steps = if (taskStatus == TaskStatus.CANCELLED) {
-            plan.steps.map {
+        // 批次4：任务收尾时**计划不能留着没执行完的步骤**（原来只在 DONE 时改状态，
+        // 步骤还停在 PENDING/READY/RUNNING —— 界面会出现"任务已完成、某步还没跑"）。
+        // 处理原则：没执行的步骤标 CANCELLED 并写明原因，**绝不标 DONE**（那不是成功）。
+        val steps = when {
+            taskStatus == TaskStatus.DONE -> plan.steps.map {
+                if (it.status.executable || it.status == PlanStepStatus.RUNNING)
+                    it.copy(status = PlanStepStatus.CANCELLED, error = "任务已收尾，本步未执行", at = now)
+                else it
+            }
+            taskStatus == TaskStatus.CANCELLED -> plan.steps.map {
                 if (it.status.executable || it.status == PlanStepStatus.RUNNING)
                     it.copy(status = PlanStepStatus.CANCELLED, at = now) else it
             }
-        } else if (taskStatus == TaskStatus.FAILED && error.isNotBlank()) {
-            plan.steps.map {
+            taskStatus == TaskStatus.FAILED && error.isNotBlank() -> plan.steps.map {
                 if (it.status == PlanStepStatus.RUNNING) it.copy(status = PlanStepStatus.FAILED, error = error.take(500)) else it
             }
-        } else {
-            plan.steps
+            else -> plan.steps
         }
         return plan.copy(status = planStatus, steps = steps, updatedAt = now)
     }
