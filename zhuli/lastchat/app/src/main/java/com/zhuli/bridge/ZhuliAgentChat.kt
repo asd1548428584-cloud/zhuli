@@ -44,7 +44,19 @@ object ZhuliAgentChat {
         "待办", "日程", "会议", "记忆", "事实", "通知", "短信", "取件码",
         // 批次5：分享进来的内容要能被问出来（"我刚分享的链接讲了啥"），
         // 否则数据进了库却永远不会走 Agent 去真查，模型只能瞎猜。
-        "分享", "链接",
+        "分享", "链接", "网页", "文章", "推文",
+    )
+
+    /**
+     * 疑问/索取表达。
+     *
+     * 只和 [DATA_WORDS] **同时命中**才进 Agent —— 单看"分享""链接"就跳多步循环，
+     * 会把"这个链接发你了"这种闲聊也拖进 Agent。这里补的是中文口语里最常见的问法
+     * （啥 / 讲了啥 / 说了啥 / 内容 / 看看），不追求穷举，也不放"吗/呢"这种泛疑问词。
+     */
+    private val QUESTION_WORDS = listOf(
+        "哪", "几", "多少", "有没有", "查", "什么", "啥",
+        "讲", "说", "内容", "看看", "总结", "原文", "标题", "是谁", "什么时候",
     )
 
     private val APPROVE_WORDS = setOf("允许", "同意", "可以", "执行", "确认", "好", "嗯", "yes", "ok")
@@ -55,8 +67,9 @@ object ZhuliAgentChat {
         val t = text.trim()
         if (t.length < 3) return false
         if (ACTION_WORDS.any { t.contains(it) }) return true
-        // 「快递到哪了」这类纯查询也走 Agent（要真查库，而不是让模型编）
-        return DATA_WORDS.any { t.contains(it) } && listOf("哪", "几", "多少", "有没有", "查", "什么").any { t.contains(it) }
+        // 「快递到哪了」「我刚分享的链接讲了啥」这类纯查询也走 Agent（要真查库，而不是让模型编）。
+        // 双条件：既提到本地数据，又是在问/要内容，避免闲聊被误判。
+        return DATA_WORDS.any { t.contains(it) } && QUESTION_WORDS.any { t.contains(it) }
     }
 
     /**

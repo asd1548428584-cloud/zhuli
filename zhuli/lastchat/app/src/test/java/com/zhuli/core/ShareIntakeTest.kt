@@ -44,6 +44,8 @@ class ShareIntakeTest {
 
     @Test
     fun `纯文本分享落进收件箱并等待提取`() {
+        // 关掉自动提取，否则流水线会在断言前把 pending 清成 0（这是并发时序，不是行为差异）
+        CapturePrefs.setAutoExtract(ctx, false)
         val r = ShareIntake.ingest(ctx, "明天下午三点和张总在国贸碰一下合同", subject = "微信")
         assertTrue("应判为文字分享，实际 $r", r is ShareIntake.Result.Text)
         val all = rows()
@@ -143,5 +145,100 @@ class ShareIntakeTest {
         val r = ShareIntake.ingest(ctx, text)
         assertTrue("通知里有同文也应允许用户主动分享入库，实际 $r", r is ShareIntake.Result.Text)
         assertNotNull(db.findRecentShareId(text, 0L))
+    }
+
+    // ---------------------------------------------------------------- 批次5 修复：视频分流
+
+    @Test
+    fun `B站链接只识别不抓取 明确留待处理状态`() {
+        val share = "https://www.bilibili.com/video/BV1xx411c7mD?share_source=qq 这个视频不错"
+        val r = ShareIntake.ingest(ctx, share, subject = "B站")
+        assertTrue("应识别成视频，实际 $r", r is ShareIntake.Result.Video)
+        assertEquals(VideoLinks.Kind.BILIBILI, (r as ShareIntake.Result.Video).kind)
+
+        val rec = rows().first()
+        assertEquals(InboxRecord.SOURCE_LINK, rec.source)
+        assertTrue("url 要留住原链接", rec.url.contains("bilibili.com"))
+        assertTrue("标题要标出是视频", rec.title.contains("B站"))
+        assertTrue("摘要必须写明未抓取及原因，实际：${rec.summary}", rec.summary.contains("未抓取"))
+        assertTrue("原始分享文本要保留", rec.text.contains("这个视频不错"))
+    }
+
+    @Test
+    fun `短视频站与 YouTube 也走视频分流`() {
+        for ((url, kind) in listOf(
+            "https://youtu.be/dQw4w9WgXcQ" to VideoLinks.Kind.YOUTUBE,
+            "https://www.douyin.com/video/123456" to VideoLinks.Kind.CN_VIDEO,
+        )) {
+            val r = ShareIntake.ingest(ctx, url)
+            assertTrue("应识别为 $kind，实际 $r", r is ShareIntake.Result.Video)
+            assertEquals(kind, (r as ShareIntake.Result.Video).kind)
+        }
+    }
+
+    @Test
+    fun `普通网页仍然是普通链接`() {
+        val r = ShareIntake.ingest(ctx, "https://example.com/article?token=abcdefghijk")
+        assertTrue("普通网页不能被当成视频，实际 $r", r is ShareIntake.Result.Link)
+    }
+
+    @Test
+    fun `伪装域名不会被当成视频站`() {
+        // evilbilibili.com 不是 bilibili.com 的子域
+        val r = ShareIntake.ingest(ctx, "https://evilbilibili.com/a?token=abcdefghijk")
+        assertTrue("只做后缀匹配，不能被伪装域名骗过，实际 $r", r is ShareIntake.Result.Link)
+    }
+
+    // ---------------------------------------------------------------- 批次5 修复：长度与去重边界
+
+    @Test
+    fun `超长文本截断后重复分享仍判重`() {
+        val long = ("这是一段很长的分享内容 " .repeat(400)).trim()
+        assertTrue("前提：确实超长", long.length > ShareIntake.MAX_TEXT)
+        val first = ShareIntake.ingest(ctx, long)
+        assertTrue(first is ShareIntake.Result.Text)
+        val second = ShareIntake.ingest(ctx, long)
+        assertTrue("截断不能让同一内容反复入库，实际 $second", second is ShareIntake.Result.Duplicate)
+        assertEquals(1, rows().size)
+    }
+
+    @Test
+    fun `截断点回退到空白 不会把 URL 切成半截`() {
+        // 前面铺满短词（含大量空白），把一条长 URL 放到上限附近：
+        // 直接按 4000 硬切会把 URL 拦腰截断，回退到最近的空白才能保住 URL 完整。
+        val text = "x ".repeat(1_990) + "https://example.com/" + "a".repeat(300)
+        assertTrue("前提：确实超长", text.length > ShareIntake.MAX_TEXT)
+        val out = ShareIntake.normalize(text)
+        assertTrue("不能超过上限", out.length <= ShareIntake.MAX_TEXT)
+        assertTrue("被截断就该整条丢掉，不能留半截 URL，实际结尾：${out.takeLast(24)}", !out.contains("http"))
+    }
+
+    @Test
+    fun `不同链接不会被互相判重`() {
+        val a = "https://example.com/a?token=abcdefghijk"
+        val b = "https://example.com/b?token=abcdefghijk"
+        assertTrue(ShareIntake.ingest(ctx, a) is ShareIntake.Result.Link)
+        assertTrue("不同链接必须各记一条", ShareIntake.ingest(ctx, b) is ShareIntake.Result.Link)
+        assertEquals(2, rows().size)
+    }
+
+    // ---------------------------------------------------------------- 批次5 修复：来源
+
+    @Test
+    fun `分享来源包名与名称会落到收件箱`() {
+        val r = ShareIntake.ingest(ctx, "和张总约了周五", pkg = "com.tencent.mm", label = "微信")
+        assertTrue(r is ShareIntake.Result.Text)
+        val rec = rows().first()
+        assertEquals("com.tencent.mm", rec.packageName)
+        assertEquals("微信", rec.appLabel)
+    }
+
+    @Test
+    fun `拿不到来源时不伪造 用中性标签`() {
+        val r = ShareIntake.ingest(ctx, "不知道从哪分享来的内容", pkg = "", label = "")
+        assertTrue(r is ShareIntake.Result.Text)
+        val rec = rows().first()
+        assertEquals("", rec.packageName)
+        assertEquals(ShareIntake.SOURCE_LABEL, rec.appLabel)
     }
 }

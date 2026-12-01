@@ -35,11 +35,13 @@ class ShareWithCharacterActivity : ComponentActivity() {
 
             // 批次5：同 AskLastChatShareActivity —— 分享的内容先落进本地收件箱，
             // 之后才能被记忆与 search_memory 检索到（以前这条链路是断的）。
+            val srcPkg = com.zhuli.core.ShareIntake.resolveSourcePackage(this@ShareWithCharacterActivity)
             com.zhuli.core.ShareIntake.ingestAsync(
                 ctx = applicationContext,
                 rawText = payload.text,
                 subject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty(),
-                pkg = intent.`package`.orEmpty(),
+                pkg = srcPkg,
+                label = com.zhuli.core.ShareIntake.labelOf(applicationContext, srcPkg),
             )
 
             val routeIntent = Intent(this@ShareWithCharacterActivity, RouteActivity::class.java).apply {

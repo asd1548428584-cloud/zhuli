@@ -39,7 +39,14 @@ object LinkExtractor {
     private val STYLE_RE = Pattern.compile("<style.*?</style>", Pattern.CASE_INSENSITIVE or Pattern.DOTALL)
     private val COMMENT_RE = Pattern.compile("<!--.*?-->", Pattern.DOTALL)
 
-    fun handle(context: Context, rawText: String, onToast: (String) -> Unit) {
+    fun handle(
+        context: Context,
+        rawText: String,
+        onToast: (String) -> Unit,
+        /** 批次5：分享来源包名/名称。拿不到就传空串 —— 不伪造来源。 */
+        pkg: String = "",
+        label: String = "",
+    ) {
         val m = URL_RE.matcher(rawText)
         // 注意：不要在循环外先调 find()——会把游标推过第一条，循环里就再也收不到它了
         val urls = LinkedHashSet<String>()
@@ -51,8 +58,8 @@ object LinkExtractor {
         val sensitive = looksSensitive(first)
         val rec = InboxRecord(
             source = InboxRecord.SOURCE_LINK,
-            packageName = "",
-            appLabel = "",
+            packageName = pkg,
+            appLabel = label,
             title = "链接",
             text = rawText.trim(),
             receivedAt = System.currentTimeMillis(),

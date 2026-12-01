@@ -39,6 +39,43 @@ class ZhuliAgentChatTest {
         assertTrue("查本地数据应进 Agent", ZhuliAgentChat.needsAgent("帮我查一下我的快递到哪了"))
     }
 
+    /**
+     * 批次5：分享进来的内容必须能被问出来。
+     * 这些句子都是用户真实会说的形态（口语疑问 + 指代），必须进 Agent 才能真查库。
+     */
+    @Test
+    fun `分享内容的口语提问会进 Agent`() {
+        val asks = listOf(
+            "我刚分享的链接讲了啥？",
+            "刚才分享的内容是什么？",
+            "我分享过哪些链接？",
+            "帮我看看刚才那个网页。",
+            "我刚才分享的文章讲了什么？",
+            "之前分享的那篇文章说了啥",
+        )
+        for (a in asks) {
+            assertTrue("应进 Agent 去查库：$a", ZhuliAgentChat.needsAgent(a))
+        }
+    }
+
+    /**
+     * 反面：句子里出现"分享""链接"只是陈述，不是在问数据 —— 不能拖进多步循环。
+     */
+    @Test
+    fun `提到分享或链接的陈述句不误进 Agent`() {
+        val chats = listOf(
+            "我把这个分享给你了",
+            "这个链接在这里",
+            "链接发你了",
+            "我把文章转给你了",
+            "这篇文章写得不错",
+            "今天好累啊",
+        )
+        for (c in chats) {
+            assertFalse("陈述句被误判成 Agent 任务：$c", ZhuliAgentChat.needsAgent(c))
+        }
+    }
+
     @Test
     fun `审批语句解析 带任务号也能精确识别`() {
         assertEquals(true, ZhuliAgentChat.parseApproval("允许"))
