@@ -136,6 +136,66 @@ class PlanCallMappingTest {
         assertTrue("工具不同绝不能继承 DONE", PlanGate.matchSteps(oldSteps, newSteps).isEmpty())
     }
 
+    // ---------------------------------------------------------------- 四轮：映射一对一
+
+    @Test fun `一个旧 DONE 步骤面对两个相似新步骤只有一个继承`() {
+        val oldSteps = listOf(
+            step("查快递", tool = "list_courier", status = PlanStepStatus.DONE, result = "8899"),
+        )
+        val newSteps = listOf(
+            PlanStep(id = "n1", title = "查快递", toolHint = "list_courier"),
+            PlanStep(id = "n2", title = "查一下快递", toolHint = "list_courier"),
+        )
+        val matched = PlanGate.matchSteps(oldSteps, newSteps)
+        assertEquals("一对一：只能有一个继承", 1, matched.size)
+        assertEquals("8899", matched.getValue("n1").result)
+        assertFalse("第二个不能重复继承同一个旧步骤", matched.containsKey("n2"))
+    }
+
+    @Test fun `两个旧 DONE 步骤面对两个新步骤正常一对一`() {
+        val oldSteps = listOf(
+            step("查快递", tool = "list_courier", status = PlanStepStatus.DONE),
+            step("建提醒", tool = "create_reminder", status = PlanStepStatus.DONE),
+        )
+        val newSteps = listOf(
+            PlanStep(id = "n1", title = "查快递", toolHint = "list_courier"),
+            PlanStep(id = "n2", title = "建提醒", toolHint = "create_reminder"),
+        )
+        val matched = PlanGate.matchSteps(oldSteps, newSteps)
+        assertEquals(2, matched.size)
+        assertEquals(PlanStepStatus.DONE, matched.getValue("n1").status)
+        assertEquals(PlanStepStatus.DONE, matched.getValue("n2").status)
+    }
+
+    @Test fun `候选标题相似但依赖不同不继承`() {
+        val oldSteps = listOf(
+            step("查快递", tool = "list_courier", status = PlanStepStatus.DONE),
+        )
+        // 新步骤标题相似、同工具，但前置依赖变了（多了一个前置）
+        val newSteps = listOf(
+            PlanStep(
+                id = "n1", title = "查快递", toolHint = "list_courier",
+                dependsOn = listOf("查路况"),
+            ),
+            PlanStep(id = "查路况", title = "查路况", toolHint = "list_traffic"),
+        )
+        assertTrue("依赖结构变了不能继承", PlanGate.matchSteps(oldSteps, newSteps).isEmpty())
+    }
+
+    @Test fun `新旧步骤数量变化不炸且保守`() {
+        val oldSteps = listOf(
+            step("查快递", tool = "list_courier", status = PlanStepStatus.DONE),
+            step("建提醒", tool = "create_reminder", status = PlanStepStatus.DONE),
+        )
+        // 新计划只有一步（任务变简单了）
+        val newSteps = listOf(
+            PlanStep(id = "合并", title = "查快递", toolHint = "list_courier"),
+        )
+        val matched = PlanGate.matchSteps(oldSteps, newSteps)
+        assertEquals(1, matched.size)
+        assertEquals(PlanStepStatus.DONE, matched.getValue("合并").status)
+    }
+
     @Test fun `依赖变化（换成不同操作）不继承 DONE`() {
         val oldSteps = listOf(
             step("查天气", tool = "list_weather", status = PlanStepStatus.DONE),

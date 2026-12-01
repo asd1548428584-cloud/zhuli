@@ -747,6 +747,21 @@ class AgentLoop(
         data object Cancelled : CallResult
     }
 
+    /**
+     * 四轮 P1：**审批所有出口**统一走这里同步计划步骤状态。
+     * 与正常执行共用 [PlanGate.syncStepFromResult] —— 一套规则，不维护两套。
+     * 拒绝/未知工具/参数校验失败/执行失败 → FAILED（带原因，下游 BLOCKED）；
+     * 同步失败留日志，绝不当成功。
+     */
+    private fun syncApprovalCallResult(taskId: String, call: ToolCall, result: ToolResult) {
+        runCatching {
+            val pl = store.getPlan(taskId)
+            if (pl != null) {
+                store.setPlan(taskId, PlanGate.syncStepFromResult(pl, call, result, clock()))
+            }
+        }.onFailure { Log.w("zhuli.agent.plan", "approval exit sync failed", it) }
+    }
+
     /** 处理一次工具调用：校验 → 策略 → （可能挂起）→ 幂等执行 → 结果回灌。 */
     private suspend fun processCall(
         task: AgentTask,
@@ -867,6 +882,15 @@ class AgentLoop(
         }
         if (!approval.valid(now)) {
             store.appendStep(note(taskId, "审批已过期，未执行任何操作；任务回到执行队列等待重新确认。"))
+            // 四轮 P1：审批过期**没有执行** —— 残留 RUNNING 回落 READY（可重试），
+            // 绝不标 DONE；runInternal 入口会再次核验依赖
+            runCatching {
+                store.getPlan(taskId)?.let { pl ->
+                    if (pl.steps.any { it.status == PlanStepStatus.RUNNING }) {
+                        store.setPlan(taskId, PlanGate.recoverRunning(pl, clock()))
+                    }
+                }
+            }.onFailure { Log.w("zhuli.agent.plan", "approval expire recover failed", it) }
             task = updateMeta(task, pendingApproval = null, pendingCall = null, phase = "TOOL_EXEC")
             task = move(task, TaskStatus.RUNNING)
             return runInternal(taskId)
@@ -877,12 +901,19 @@ class AgentLoop(
         }
         val tool = tools.get(call.name)
         if (tool == null) {
-            store.appendStep(toolStep(taskId, call, ToolResult.fail("未知工具：${call.name}"), 0))
+            val unknown = ToolResult.fail("未知工具：${call.name}")
+            store.appendStep(toolStep(taskId, call, unknown, 0))
+            // 四轮 P1：未知工具 → 对应步骤 FAILED（不永久 RUNNING），再继续跑让模型换方案
+            syncApprovalCallResult(taskId, call, unknown)
             task = clearApproval(task, now)
             return runInternal(taskId)
         }
         if (!allow) {
-            store.appendStep(toolStep(taskId, call, ToolResult.fail("用户拒绝执行"), 0))
+            val rejected = ToolResult.fail("用户拒绝执行")
+            store.appendStep(toolStep(taskId, call, rejected, 0))
+            // 四轮 P1：用户拒绝 → 步骤明确 FAILED（保留拒绝原因），绝不保留 RUNNING；
+            // 拒绝后计划门禁不会再把这一步当可执行步骤放行
+            syncApprovalCallResult(taskId, call, rejected)
             task = clearApproval(task, now)
             task = move(task, TaskStatus.RUNNING)
             // 拒绝了也要让模型知道，它才能换方案或收尾
@@ -891,7 +922,10 @@ class AgentLoop(
 
         val invalid = ToolArguments.validate(tool.spec, call.arguments)
         if (invalid != null) {
-            store.appendStep(toolStep(taskId, call, ToolResult.fail("参数校验失败：$invalid"), 0))
+            val badArgs = ToolResult.fail("参数校验失败：$invalid")
+            store.appendStep(toolStep(taskId, call, badArgs, 0))
+            // 四轮 P1：参数校验失败 → 步骤 FAILED（保留错误原因），下游随之 BLOCKED
+            syncApprovalCallResult(taskId, call, badArgs)
             task = clearApproval(task, now)
             task = move(task, TaskStatus.RUNNING)
             return runInternal(taskId)
@@ -905,17 +939,8 @@ class AgentLoop(
         val callResult = processCall(task, call, emptyList(), approved = true)
         // 三轮 P1：**审批路径与正常执行共用同一套步骤状态管理** ——
         // 用**本次调用的真实结果**同步（不用 lastOrNull，避免旧结果冒充本次）。
-        // 拒绝/参数错/未知工具/执行失败都通过 result 反映，步骤不会永久 RUNNING。
         val result = (callResult as? CallResult.Continue)?.result ?: ToolResult.ok("")
-        runCatching {
-            val pl = store.getPlan(taskId)
-            if (pl != null) {
-                store.setPlan(
-                    taskId,
-                    PlanGate.syncStepFromResult(pl, call, result, clock()),
-                )
-            }
-        }.onFailure { Log.w("zhuli.agent.plan", "approve step sync failed", it) }
+        syncApprovalCallResult(taskId, call, result)
         task = clearApproval(store.get(taskId) ?: task, now)
         if (task.status.terminal) return RunOutcome.Completed(task)
         task = move(task, TaskStatus.RUNNING)

@@ -331,6 +331,14 @@ object PlanGate {
      * 任何一条不满足 → 返回 null（**保守**：不继承 DONE，已完成步骤若可能有外部副作用
      * 就当未完成重新确认，绝不静默重跑）。
      */
+    /**
+     * 三轮 P1：**一对一**映射 —— 一个旧步骤最多映射到一个新步骤，一个新步骤最多
+     * 继承一个旧步骤。
+     *
+     * 贪心分配（按新步骤顺序）：每个新步骤只在**还没被认领**的旧步骤里找匹配。
+     * 两个新步骤竞争同一个旧步骤时，只有先到的能继承 —— 后到的没有旧步骤可用，
+     * 保守不继承 DONE（绝不把一个旧 DONE 拆给多个新步骤）。
+     */
     fun matchSteps(
         oldSteps: List<PlanStep>,
         newSteps: List<PlanStep>,
@@ -338,14 +346,19 @@ object PlanGate {
         val out = LinkedHashMap<String, PlanStep>()
         val oldById = oldSteps.associateBy { it.id }
         val newById = newSteps.associateBy { it.id }
+        val claimed = HashSet<String>() // 已被新步骤认领的旧步骤 id
         for (ns in newSteps) {
             val cand = oldSteps.firstOrNull { os ->
-                os.toolHint == ns.toolHint &&
+                os.id !in claimed &&
+                    os.toolHint == ns.toolHint &&
                     os.toolHint.isNotBlank() &&
                     titleSimilar(os.title, ns.title) &&
                     depsMatch(os, ns, oldById, newById)
             }
-            if (cand != null) out[ns.id] = cand
+            if (cand != null) {
+                out[ns.id] = cand
+                claimed.add(cand.id)
+            }
         }
         return out
     }
