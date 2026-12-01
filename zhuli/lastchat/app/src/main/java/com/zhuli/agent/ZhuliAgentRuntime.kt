@@ -235,6 +235,15 @@ object ZhuliAgentRuntime : KoinComponent {
         _router.registerProviderForTest(p)
     }
 
+    /**
+     * **仅测试/诊断**：把当前注册表的工具 schema 拼成 OpenAI 兼容 JSON 数组。
+     * 生产代码零调用方；唯一调用者是 src/debug 的测试钩子（用于排查"服务商拒收工具载荷"）。
+     */
+    fun debugToolsJson(): String {
+        if (!initialized) return "[]"
+        return ToolSpec.openAiToolsJson(_tools.specs())
+    }
+
     fun registerTestTool(t: RegisteredTool) {
         check(initialized) { "请先 init(context) 再注册测试工具" }
         _tools.registerToolForTest(t)

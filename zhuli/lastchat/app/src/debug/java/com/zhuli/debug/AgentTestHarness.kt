@@ -48,6 +48,7 @@ import java.util.concurrent.atomic.AtomicLong
  * adb shell run-as lastchat.rikkafork.cocolal.dev cat files/agent_test/status.json
  * ```
  * 命令：setup / run / plan / confirm / approve / deny / pause / resume / cancel / status / list
+ *       / cloud（写云通道配置，真实模型验证用）/ task（真实模型跑任务）
  */
 
 private const val TAG = "zhuli.agenttest"
@@ -329,6 +330,10 @@ fun buildMockTools(): List<RegisteredTool> = listOf(
 object AgentTestState {
     @Volatile
     var provider: ScriptedTestProvider? = null
+
+    /** Mock 工具全局只注册一次（真实模型模式没有 provider 标志可依赖）。 */
+    @Volatile
+    var toolsRegistered: Boolean = false
     val taskByScenario = ConcurrentHashMap<String, String>()
     val outcomeByScenario = ConcurrentHashMap<String, String>()
     @Volatile
@@ -360,7 +365,13 @@ class AgentTestReceiver : BroadcastReceiver() {
         val cmd = intent.getStringExtra("cmd") ?: return
         zhuli("收到测试命令：$cmd")
         when (cmd) {
-            "setup" -> setup(ctx)
+            "setup" -> setup(ctx, scripted = intent.getBooleanExtra("scripted", true))
+            // 真实模型验证：写入云通道配置（key 只落设备，不进仓库）
+            "cloud" -> setCloud(ctx, intent)
+            // 真实模型跑任务（不注册脚本后端，可带规划）
+            "task" -> realTask(ctx, intent)
+            // 诊断：用真实工具载荷发一次最小请求，定位服务商拒收原因
+            "probe" -> probe(ctx)
             "run" -> runScenario(ctx, intent)
             // 批次4：规划链路（生成计划 → 用户确认 → 执行）
             "plan" -> runScenario(ctx, intent, planning = true)
@@ -386,13 +397,25 @@ class AgentTestReceiver : BroadcastReceiver() {
         android.util.Log.i(TAG, msg)
     }
 
-    private fun setup(ctx: Context) {
+    private fun setup(ctx: Context, scripted: Boolean = true) {
         // 接收器可能在用户打开应用之前触发：先保证 runtime 已初始化
         ZhuliAgentRuntime.init(ctx)
+        if (!scripted) {
+            // 真实模型模式：只挂 Mock 工具，不注册脚本化后端（否则 tier=3 会盖住真实云通道）
+            if (!AgentTestState.toolsRegistered) {
+                buildMockTools().forEach { ZhuliAgentRuntime.registerTestTool(it) }
+                AgentTestState.toolsRegistered = true
+                zhuli("真实模型模式：Mock 工具已注册（未注册脚本后端）")
+            }
+            return
+        }
         if (AgentTestState.provider == null) {
             val p = ScriptedTestProvider()
             ZhuliAgentRuntime.registerTestProvider(p)
-            buildMockTools().forEach { ZhuliAgentRuntime.registerTestTool(it) }
+            if (!AgentTestState.toolsRegistered) {
+                buildMockTools().forEach { ZhuliAgentRuntime.registerTestTool(it) }
+                AgentTestState.toolsRegistered = true
+            }
             AgentTestState.provider = p
             zhuli("测试后端与 Mock 工具已注册（真实 loop/policy/store）")
         }
@@ -404,6 +427,96 @@ class AgentTestReceiver : BroadcastReceiver() {
      * 还要再调一次模型。按活跃测试任务 goal 里的场景名把剧本接回去——统一给"收尾分支"
      * （turn 取大数），因为重启前的中间轮次已经落库，不需要重放。
      */
+    /**
+     * 真实模型验证入口（批次4 验收）：把云通道地址/模型/密钥写入设备。
+     * **只写设备本地**（AssistantPrefs + Keystore），密钥不打印、不进仓库、不上传。
+     */
+    private fun setCloud(ctx: Context, intent: Intent) {
+        ZhuliAgentRuntime.init(ctx)
+        val base = intent.getStringExtra("base")?.trim().orEmpty()
+        val model = intent.getStringExtra("model")?.trim().orEmpty()
+        val key = intent.getStringExtra("key")?.trim().orEmpty()
+        if (base.isNotBlank()) com.zhuli.core.AssistantPrefs.setLinkBaseUrl(ctx, base)
+        if (model.isNotBlank()) com.zhuli.core.AssistantPrefs.setLinkModel(ctx, model)
+        if (key.isNotBlank()) {
+            val ok = com.zhuli.core.SecureKeyStore.put(ctx, key)
+            zhuli("云通道密钥写入：ok=$ok len=${key.length}")
+        }
+        val ep = com.zhuli.core.CloudClient.endpoint(ctx)
+        zhuli("云通道配置：base=${ep?.base ?: "（未配置）"} model=${ep?.model ?: "-"} keyLen=${ep?.key?.length ?: 0}")
+        AgentTestState.lastError = if (ep == null) "云通道未配置成功" else ""
+    }
+
+    /**
+     * 诊断：用**当前真实工具载荷**发一次最小请求。
+     * 工具 schema 不含用户数据，可以安全落盘；消息只有一句 "hi"。
+     */
+    private suspend fun probe(ctx: Context) {
+        ZhuliAgentRuntime.init(ctx)
+        val tools = ZhuliAgentRuntime.debugToolsJson()
+        AgentTestState.lastError = ""
+        try {
+            val body = com.zhuli.core.CloudClient.completeOnce(
+                ctx, com.zhuli.core.PrivacyRouter.Task.CHAT,
+                """[{"role":"user","content":"hi"}]""",
+                tools, 0.3,
+            )
+            AgentTestState.lastError = "probe ok：${body.take(200)}"
+            zhuli("probe ok，返回 ${body.length} 字")
+        } catch (t: Throwable) {
+            AgentTestState.lastError = "probe fail：${t.message?.take(300)}"
+            zhuli("probe fail：${t.message?.take(300)}")
+        }
+        val dir = File(ctx.filesDir, "agent_test").apply { mkdirs() }
+        File(dir, "tools.json").writeText(tools)
+        zhuli("工具载荷已落盘：${tools.length} 字 / ${ZhuliAgentRuntime.debugToolsJson().count { it == '{' }} 个对象")
+    }
+
+    /** 真实模型跑任务：可选规划，不使用脚本后端。 */
+    private suspend fun realTask(ctx: Context, intent: Intent) {
+        setup(ctx, scripted = false)
+        val goal = intent.getStringExtra("goal")?.takeIf { it.isNotBlank() }
+        if (goal == null) { AgentTestState.lastError = "缺 goal"; return }
+        val planning = intent.getBooleanExtra("plan", true)
+        val session = intent.getStringExtra("session")?.takeIf { it.isNotBlank() } ?: "real"
+        zhuli("真实模型任务：planning=$planning goal=$goal")
+        AgentTestState.scope.launch {
+            try {
+                val label = if (planning) {
+                    when (val o = ZhuliAgentRuntime.startWithPlanning(goal, origin = "test", sessionId = session)) {
+                        is com.zhuli.agent.AgentLoop.StartOutcome.Planned -> {
+                            AgentTestState.taskByScenario["real"] = o.task.id
+                            "Planned(待确认)"
+                        }
+                        is com.zhuli.agent.AgentLoop.StartOutcome.NeedsInfo -> {
+                            AgentTestState.taskByScenario["real"] = o.task.id
+                            "NeedsInfo"
+                        }
+                        is com.zhuli.agent.AgentLoop.StartOutcome.Ran -> o.outcome.javaClass.simpleName +
+                            ((o.outcome as? com.zhuli.agent.RunOutcome.Failed)?.let { "：${it.error}" } ?: "")
+                    }
+                } else {
+                    ZhuliAgentRuntime.start(goal, origin = "test", sessionId = session).javaClass.simpleName
+                }
+                AgentTestState.outcomeByScenario["real"] = label
+                zhuli("真实模型任务结束：$label")
+            } catch (t: Throwable) {
+                AgentTestState.outcomeByScenario["real"] = "THROWN:${t.message}"
+                zhuli("真实模型任务异常：${t.message}")
+            }
+        }
+        repeat(60) {
+            val t = ZhuliAgentRuntime.store.recent(30).firstOrNull { it.goal == goal }
+            if (t != null) {
+                AgentTestState.taskByScenario["real"] = t.id
+                zhuli("真实任务已创建：${t.id} 状态=${t.status}")
+                return
+            }
+            delay(250)
+        }
+        AgentTestState.lastError = "任务 15 秒内未出现在 store"
+    }
+
     private fun restoreScriptForActiveTasks() {
         val p = AgentTestState.provider ?: return
         for (t in ZhuliAgentRuntime.store.active()) {

@@ -317,7 +317,10 @@ object CloudClient {
             c.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
             val code = c.responseCode
             if (code != 200) {
-                val err = try { c.errorStream?.bufferedReader()?.readText()?.take(120) } catch (_: Throwable) { "" }
+                val err = (try { c.errorStream?.bufferedReader()?.readText()?.take(2_000) } catch (_: Throwable) { "" }).orEmpty()
+                // 诊断用：错误体原文落日志（不进 UI、不进异常消息）。
+                // 之前只截 120 字进异常，遇到服务商的 "Invalid Field [...]" 根本看不出是哪个字段。
+                if (err.isNotBlank()) Log.w(TAG, "HTTP $code 错误体：${err.take(800)}")
                 PrivacyRouter.audit(ctx, task, ep.host, ep.model, payload, ok = false, note = joinNote(gateNote, "HTTP $code"))
                 throw IllegalStateException("HTTP $code ${err.orEmpty().take(60)}")
             }

@@ -60,3 +60,6 @@ zhuli_e2e_key.txt
 **/assets/*secret*
 **/assets/*apikey*
 
+
+# 本机 API 密钥（绝不入库）
+key.txt

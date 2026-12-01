@@ -135,6 +135,33 @@ class PlanSolverTest {
         assertNull("无可用后端必须返回 null", plan)
     }
 
+    /**
+     * 批次4 实测回归：真实模型会把 toolHint 写成 `工具名(参数)`。
+     * 必须规整成注册表里的工具名，否则 PlanGate 精确匹配失配 → 调用变"计划外"，
+     * 步骤永远标不上 DONE，收尾时又被报成"未执行"。
+     */
+    @Test fun `模型写的 工具名加参数 形式会被规整`() = runBlocking {
+        val json = planJson(
+            step("查", toolHint = "test_read(query=hello)") + "," +
+                step("写", dependsOn = "查", toolHint = "test_note(text=done)"),
+        )
+        val solver = PlanSolver(routerFor(json))
+        val plan = solver.solve(PlanSolver.Input(goal = "x"), toolNames = setOf("test_read", "test_note"))
+        assertNotNull(plan)
+        assertEquals("test_read", plan!!.steps[0].toolHint)
+        assertEquals("test_note", plan.steps[1].toolHint)
+        assertFalse("已知只读工具不该被强制审批", plan.steps[0].needsApproval)
+    }
+
+    @Test fun `未知工具保持原样并强制审批`() = runBlocking {
+        val json = planJson(step("猜", toolHint = """ghost_tool(x=1)"""))
+        val solver = PlanSolver(routerFor(json))
+        val plan = solver.solve(PlanSolver.Input(goal = "x"), toolNames = setOf("test_read"))
+        assertNotNull(plan)
+        assertEquals("""ghost_tool(x=1)""", plan!!.steps[0].toolHint)
+        assertTrue("未知工具必须要求审批", plan.steps[0].needsApproval)
+    }
+
     @Test fun `超过步骤上限被截断`() = runBlocking {
         val many = (1..12).joinToString(",") { step("步骤$it") }
         val solver = PlanSolver(routerFor(planJson(many)))

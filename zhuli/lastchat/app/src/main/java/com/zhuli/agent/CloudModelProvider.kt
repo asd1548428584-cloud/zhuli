@@ -33,8 +33,12 @@ class CloudModelProvider(
     override suspend fun complete(request: ModelRequest): ModelResponse {
         // 批次 B：三家 Provider 共用一套中立消息 → OpenAI 格式转换，工具调用与结果按 ID 配对。
         val messages = ProviderMessageFormat.openAi(request.messages)
-        val toolsJson = if (request.tools.isEmpty()) "" else
-            JSONArray(request.tools.map { it.toOpenAiJson() }).toString()
+        // 批次4 验收修复：这里必须生成 **JSON 数组**，不是"字符串数组"。
+        // 旧写法 `JSONArray(list.map { it.toOpenAiJson() })` 会把每个工具变成带引号的字符串
+        // （["{...}","{...}"]），严格校验的 OpenAI 兼容端点直接 400
+        // "failed to parse request body"；本地宽松端点会静默忽略 tools —— 表现为
+        // "云端工具调用从来没成功过，只会降级成本地纯文本"。
+        val toolsJson = ToolSpec.openAiToolsJson(request.tools)
 
         val started = System.currentTimeMillis()
         val msg = try {

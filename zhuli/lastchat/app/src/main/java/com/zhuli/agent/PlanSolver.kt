@@ -78,6 +78,22 @@ class PlanSolver(
         return validate(plan, input, toolNames)
     }
 
+    /**
+     * 批次4：把模型写的工具提示规整成**注册表里的工具名**。
+     *
+     * 实测（真实模型 xing4.1-preview）模型经常把 toolHint 写成
+     * `test_read(query="hello")` 这种"名字+参数"形式。如果原样保留，
+     * PlanGate 按"toolHint == 调用名"精确匹配会全部失配 → 真实调用被当成计划外调用，
+     * 步骤永远标不上 DONE，最后收尾时又被报成"未执行"。
+     *
+     * 只在**前缀确实是注册工具**时才规整；对未知工具保持原样（继续按未知工具保守处理）。
+     */
+    private fun normalizeToolHint(raw: String, names: Set<String>): String {
+        if (raw.isBlank() || names.contains(raw)) return raw
+        val head = raw.takeWhile { it.isLetterOrDigit() || it == '_' || it == '-' || it == '.' }
+        return if (head.isNotBlank() && names.contains(head)) head else raw
+    }
+
     // ---------------------------------------------------------------- 解析
 
     private fun parsePlan(text: String): AgentPlan? {
@@ -115,7 +131,7 @@ class PlanSolver(
             val title = step.title.trim()
             if (title.isBlank()) return null
             if (byTitle.containsKey(title)) return null // 重名 = 模型没想清楚
-            val tool = step.toolHint.trim()
+            val tool = normalizeToolHint(step.toolHint.trim(), toolNames)
             val known = tool.isBlank() || toolNames.contains(tool)
             val risky = tool.isNotBlank() && riskyHint.containsMatchIn(tool)
             byTitle[title] = step.copy(

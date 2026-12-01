@@ -74,6 +74,19 @@ data class ToolSpec(
         append("}}")
     }
 
+    companion object {
+        /**
+         * 批次4：把工具列表编成 OpenAI 兼容的 `tools` 数组。
+         *
+         * **必须**返回"JSON 数组字面量"（`[{"type":...},...]`），而不是把每个工具塞进
+         * `JSONArray(listOf(String))` —— 后者会变成 `["{...}"]`，严格校验的服务商直接
+         * 400 "failed to parse request body"，宽松的会静默丢弃 tools，
+         * 表现就是"云端工具调用永远不生效，只会降级本地"。
+         */
+        fun openAiToolsJson(tools: List<ToolSpec>): String =
+            if (tools.isEmpty()) "" else tools.joinToString(",", "[", "]") { it.toOpenAiJson() }
+    }
+
     private fun quote(s: String): String = buildString {
         append('"')
         for (c in s) when (c) {
