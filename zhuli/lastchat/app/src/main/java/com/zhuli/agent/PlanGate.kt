@@ -275,6 +275,26 @@ object PlanGate {
         }
     }
 
+    /**
+     * 五轮 P1：**审批出口统一入口** —— 按 toolHint 定位本次调用所属步骤：
+     * - 成功：只有 RUNNING 才标 DONE（syncStepFromResult）；
+     * - 失败：从**任意非 DONE 状态**标 FAILED（审批出口时步骤可能还没被标 RUNNING，
+     *   例如未知工具/参数校验在 processPlannedCall 之前就返回了）。
+     */
+    fun applyResult(
+        plan: AgentPlan,
+        call: ToolCall,
+        result: ToolResult,
+        now: Long,
+    ): AgentPlan {
+        if (result.ok) return syncStepFromResult(plan, call, result, now)
+        val step = plan.steps.firstOrNull {
+            it.toolHint == call.name && it.status != PlanStepStatus.DONE
+        }
+            ?: return plan
+        return failStep(plan, step.id, result.error.ifBlank { result.text }, now)
+    }
+
     /** 任务终态 → 计划状态同步。 */
     fun syncWithTask(plan: AgentPlan, taskStatus: TaskStatus, now: Long, error: String = ""): AgentPlan {
         val planStatus = when (taskStatus) {
@@ -332,33 +352,47 @@ object PlanGate {
      * 就当未完成重新确认，绝不静默重跑）。
      */
     /**
-     * 三轮 P1：**一对一**映射 —— 一个旧步骤最多映射到一个新步骤，一个新步骤最多
-     * 继承一个旧步骤。
+     * 五轮 P1：**两阶段唯一匹配** —— 消除贪心顺序带来的歧义继承。
      *
-     * 贪心分配（按新步骤顺序）：每个新步骤只在**还没被认领**的旧步骤里找匹配。
-     * 两个新步骤竞争同一个旧步骤时，只有先到的能继承 —— 后到的没有旧步骤可用，
-     * 保守不继承 DONE（绝不把一个旧 DONE 拆给多个新步骤）。
+     * 第一阶段：构建候选边（toolHint 相同 + 标题相似 + 依赖对应同一组操作）。
+     * 第二阶段：只保留**双方都唯一**的候选 ——
+     * - 旧步骤恰好只有一个候选新步骤；
+     * - 新步骤恰好只有一个候选旧步骤；
+     * 任何一侧存在多个候选 → 歧义 → 不建立映射（不继承 DONE）。
+     *
+     * 结果与新旧步骤的列表顺序无关（纯集合运算）。
+     * 不继承 DONE ≠ 盲目重跑有外部副作用的操作：无法确认历史执行结果的步骤
+     * 保持未完成，走幂等记录与审批机制，必要时暂停要求确认。
      */
     fun matchSteps(
         oldSteps: List<PlanStep>,
         newSteps: List<PlanStep>,
     ): Map<String, PlanStep> {
-        val out = LinkedHashMap<String, PlanStep>()
         val oldById = oldSteps.associateBy { it.id }
         val newById = newSteps.associateBy { it.id }
-        val claimed = HashSet<String>() // 已被新步骤认领的旧步骤 id
+        // 第一阶段：候选边 newId -> 候选旧步骤列表
+        val candidates = LinkedHashMap<String, MutableList<PlanStep>>()
         for (ns in newSteps) {
-            val cand = oldSteps.firstOrNull { os ->
-                os.id !in claimed &&
-                    os.toolHint == ns.toolHint &&
+            val cands = oldSteps.filter { os ->
+                os.toolHint == ns.toolHint &&
                     os.toolHint.isNotBlank() &&
                     titleSimilar(os.title, ns.title) &&
                     depsMatch(os, ns, oldById, newById)
             }
-            if (cand != null) {
-                out[ns.id] = cand
-                claimed.add(cand.id)
-            }
+            if (cands.isNotEmpty()) candidates[ns.id] = cands.toMutableList()
+        }
+        // 旧步骤侧候选数（用于唯一性判定）
+        val oldCandidateCount = HashMap<String, Int>()
+        for (cands in candidates.values) {
+            for (os in cands) oldCandidateCount.merge(os.id, 1) { a, b -> a + b }
+        }
+        // 第二阶段：双方唯一才映射
+        val out = LinkedHashMap<String, PlanStep>()
+        for ((newId, cands) in candidates) {
+            if (cands.size != 1) continue              // 新步骤有多个旧候选 → 歧义
+            val old = cands[0]
+            if ((oldCandidateCount[old.id] ?: 0) != 1) continue // 旧步骤有多个新候选 → 歧义
+            out[newId] = old
         }
         return out
     }

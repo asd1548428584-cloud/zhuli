@@ -270,37 +270,216 @@ class AgentPlanE2ETest {
         assertEquals("指纹不匹配 → 步骤 FAILED（不是 DONE）", PlanStepStatus.FAILED, plan.steps[0].status)
     }
 
-    @Test fun `重新规划一对一映射不重复继承 DONE`() = runBlocking {
-        val store = InMemoryAgentStore()
-        // 旧计划：一个 DONE 步骤
-        val loop = loop(store, listOf(ModelResponse(text = "完成", providerId = "s", modelId = "s")))
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
-        val plan = store.getPlan(planned.task.id)!!
-        store.setPlan(
-            planned.task.id,
-            plan.copy(steps = listOf(
-                PlanStep(id = "查快递", title = "查快递", toolHint = "list_courier",
-                    status = PlanStepStatus.DONE, result = "8899"),
-            )),
-        )
+    // ---------------------------------------------------------------- 五轮：审批恢复闭环
 
-        // 新计划：两个都跟"查快递"相似（同工具）—— 只有一个能继承 DONE
-        val loop2 = loop(store, listOf(ModelResponse(text = "完成", providerId = "s", modelId = "s")))
-        val replanned = loop2.replan(
-            planned.task.id,
-            "整理行程",
+    /** 两步都是 READ_ONLY：批准后第二步（依赖第一步）正常执行。 */
+    private fun twoReadonlyLoop(store: InMemoryAgentStore) = AgentLoop(
+        router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
+            modelCalls(call("c1", "list_weather")),
+            modelCalls(call("c2", "list_courier")),
+            ModelResponse(text = "完成", providerId = "s", modelId = "s"),
+        )))),
+        tools = ToolRegistry(listOf(tool("list_weather"), tool("list_courier"))),
+        store = store,
+        policy = PolicyEngine(),
+        planner = PlanSolver(ModelRouter(providers = listOf(ScriptedProvider(listOf(
+            ModelResponse(text = """{"steps":[
+                {"title":"查天气","dependsOn":[],"toolHint":"list_weather"},
+                {"title":"查快递","dependsOn":["查天气"],"toolHint":"list_courier"}]}""",
+                providerId = "s", modelId = "s"),
+            ModelResponse(text = "done", providerId = "s", modelId = "s"),
+        ))), clock = { 1_000L }),
+    )
+
+    @Test fun `批准后依赖它的第二步正常执行`() = runBlocking {
+        val store = InMemoryAgentStore()
+        val loop = twoReadonlyLoop(store)
+        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val outcome = loop.confirmPlan(planned.task.id)
+        assertTrue("READ_ONLY 无需审批，直接完成", outcome is RunOutcome.Completed)
+        val plan = store.getPlan(planned.task.id)!!
+        assertEquals("第一步 DONE", PlanStepStatus.DONE, plan.steps[0].status)
+        assertEquals("依赖满足的第二步也 DONE", PlanStepStatus.DONE, plan.steps[1].status)
+    }
+
+    @Test fun `第一项批准后第二项需要审批能正确挂起恢复`() = runBlocking {
+        val store = InMemoryAgentStore()
+        // 第一步 READ_ONLY（批准即执行），第二步 WRITE_LOCAL（需要审批）
+        val loop = AgentLoop(
+            router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                modelCalls(call("c1", "list_weather")),
+                modelCalls(call("c2", "create_reminder")),
+                ModelResponse(text = "完成", providerId = "s", modelId = "s"),
+            )))),
+            tools = ToolRegistry(listOf(
+                tool("list_weather"),
+                RegisteredTool(
+                    ToolSpec("create_reminder", "建提醒", """{"type":"object","properties":{}}"""),
+                    Risk.WRITE_LOCAL, "reminder",
+                    execute = { ToolResult.ok("提醒已建") },
+                ),
+            )),
+            store = store,
+            policy = PolicyEngine(),
+            planner = PlanSolver(ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                ModelResponse(text = """{"steps":[
+                    {"title":"查天气","dependsOn":[],"toolHint":"list_weather"},
+                    {"title":"建提醒","dependsOn":["查天气"],"toolHint":"create_reminder"}]}""",
+                    providerId = "s", modelId = "s"),
+                ModelResponse(text = "done", providerId = "s", modelId = "s"),
+            ))), clock = { 1_000L }),
         )
-        // 手动构造歧义场景：直接调 matchSteps 验证一对一
-        val oldSteps = store.getPlan(planned.task.id)!!.steps
-        val newSteps = listOf(
-            PlanStep(id = "n1", title = "查快递", toolHint = "list_courier"),
-            PlanStep(id = "n2", title = "查一下快递", toolHint = "list_courier"),
+        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val first = loop.confirmPlan(planned.task.id)
+        assertTrue("第一步直接执行完成", first is RunOutcome.Completed)
+        assertEquals("第一步 DONE", PlanStepStatus.DONE, store.getPlan(planned.task.id)!!.steps[0].status)
+
+        // 重新跑一轮让模型再次提出 create_reminder（模拟审批恢复后的下一轮）
+        val second = loop.confirmPlan(planned.task.id)
+        // create_reminder 需要审批 → 挂起（剩余队列已持久化）
+        assertTrue("第二项需要审批 → 挂起", second is RunOutcome.Suspended)
+        val done = loop.approve(planned.task.id, allow = true)
+        assertTrue("批准后完成", done is RunOutcome.Completed)
+        val plan = store.getPlan(planned.task.id)!!
+        assertEquals("第二步 DONE", PlanStepStatus.DONE, plan.steps[1].status)
+    }
+
+    @Test fun `审批恢复不匹配计划步骤时不推进计划`() = runBlocking {
+        val store = InMemoryAgentStore()
+        // 计划只有"查天气"一步；模型却额外调 list_courier（计划外）
+        val loop = AgentLoop(
+            router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                modelCalls(call("c1", "list_weather"), call("c2", "list_courier")),
+                ModelResponse(text = "完成", providerId = "s", modelId = "s"),
+            )))),
+            tools = ToolRegistry(listOf(tool("list_weather"), tool("list_courier"))),
+            store = store,
+            policy = PolicyEngine(),
+            planner = PlanSolver(ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                ModelResponse(text = """{"steps":[{"title":"查天气","dependsOn":[],"toolHint":"list_weather"}]}""",
+                    providerId = "s", modelId = "s"),
+                ModelResponse(text = "done", providerId = "s", modelId = "s"),
+            ))), clock = { 1_000L }),
         )
-        val matched = PlanGate.matchSteps(oldSteps, newSteps)
-        assertEquals("一对一：只有一个能继承", 1, matched.size)
-        assertEquals("8899", matched.getValue("n1").result)
-        assertFalse("第二个不能重复继承", matched.containsKey("n2"))
+        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val outcome = loop.confirmPlan(planned.task.id)
+        assertTrue(outcome is RunOutcome.Completed)
+        val plan = store.getPlan(planned.task.id)!!
+        // 计划外 list_courier 不推进任何步骤；查天气正常 DONE
+        assertEquals("计划步骤不受计划外调用影响", PlanStepStatus.DONE, plan.steps[0].status)
+    }
+
+    @Test fun `取消任务后剩余队列不继续执行`() = runBlocking {
+        val store = InMemoryAgentStore()
+        val loop = twoReadonlyLoop(store)
+        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        loop.cancel(planned.task.id, "用户不想要了")
+        val task = store.get(planned.task.id)!!
+        assertEquals(TaskStatus.CANCELLED, task.status)
+        val plan = store.getPlan(planned.task.id)!!
+        assertTrue("取消后计划终态", plan.status == PlanStatus.CANCELLED)
+        assertTrue("未完成步骤全部 CANCELLED",
+            plan.steps.all { it.status == PlanStepStatus.CANCELLED })
+    }
+
+    /**
+     * 五轮 P1：**真实重新规划闭环** ——
+     * 1) 创建旧计划；2) 真实执行其中一步到 DONE；3) 保存旧计划独立快照；
+     * 4) 真实 replan；5) 从 store 读新计划；6) 只继承可靠匹配的 DONE，
+     * 歧义步骤不继承（不会盲目重跑）。
+     */
+    @Test fun `真实重新规划只继承唯一匹配的 DONE`() = runBlocking {
+        val store = InMemoryAgentStore()
+        // 旧计划：一步（查快递，READ_ONLY，可直接执行）
+        val loop = AgentLoop(
+            router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                modelCalls(call("c1", "list_courier")),
+                ModelResponse(text = "完成", providerId = "s", modelId = "s"),
+            )))),
+            tools = ToolRegistry(listOf(tool("list_courier"))),
+            store = store,
+            policy = PolicyEngine(),
+            planner = PlanSolver(ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                ModelResponse(text = """{"steps":[{"title":"查快递","dependsOn":[],"toolHint":"list_courier"}]}""",
+                    providerId = "s", modelId = "s"),
+                ModelResponse(text = "done", providerId = "s", modelId = "s"),
+            ))), clock = { 1_000L }),
+        )
+        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val outcome = loop.confirmPlan(planned.task.id)
+        assertTrue("真实执行第一步", outcome is RunOutcome.Completed)
+
+        // 旧计划独立快照（replan 会覆盖 store，必须先存）
+        val oldPlan = store.getPlan(planned.task.id)!!
+        assertEquals("旧计划第一步应真实 DONE", PlanStepStatus.DONE, oldPlan.steps[0].status)
+
+        // 真实 replan：新计划里两个步骤都与"查快递"同工具相似 → 双方歧义 → 都不继承
+        val loop2 = AgentLoop(
+            router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                ModelResponse(text = "完成", providerId = "s", modelId = "s"),
+            )))),
+            tools = ToolRegistry(listOf(tool("list_courier"))),
+            store = store,
+            policy = PolicyEngine(),
+            planner = PlanSolver(ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                ModelResponse(text = """{"steps":[
+                    {"title":"查快递","dependsOn":[],"toolHint":"list_courier"},
+                    {"title":"查一下快递","dependsOn":[],"toolHint":"list_courier"}]}""",
+                    providerId = "s", modelId = "s"),
+                ModelResponse(text = "done", providerId = "s", modelId = "s"),
+            ))), clock = { 1_000L }),
+        )
+        val replanned = loop2.replan(planned.task.id, "整理行程（含查快递）")
+
+        // 从 store 读**重新规划后的新计划**（不是把新计划当旧计划再传一遍）
+        val newPlan = store.getPlan(planned.task.id)!!
         assertNotNull(replanned)
+        assertEquals("歧义：两个相似新步骤都不继承 DONE", 2, newPlan.steps.size)
+        assertTrue("第一步不得继承 DONE", newPlan.steps[0].status != PlanStepStatus.DONE)
+        assertTrue("第二步不得继承 DONE", newPlan.steps[1].status != PlanStepStatus.DONE)
+        // 旧计划的执行记录保留在快照里（可追溯），新计划不会盲目重跑
+        assertEquals("旧快照仍可追溯到 DONE", PlanStepStatus.DONE, oldPlan.steps[0].status)
+    }
+
+    @Test fun `唯一改名的步骤正常继承 DONE`() = runBlocking {
+        val store = InMemoryAgentStore()
+        val loop = AgentLoop(
+            router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                modelCalls(call("c1", "list_courier")),
+                ModelResponse(text = "完成", providerId = "s", modelId = "s"),
+            )))),
+            tools = ToolRegistry(listOf(tool("list_courier"))),
+            store = store,
+            policy = PolicyEngine(),
+            planner = PlanSolver(ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                ModelResponse(text = """{"steps":[{"title":"查快递","dependsOn":[],"toolHint":"list_courier"}]}""",
+                    providerId = "s", modelId = "s"),
+                ModelResponse(text = "done", providerId = "s", modelId = "s"),
+            ))), clock = { 1_000L }),
+        )
+        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        assertTrue(loop.confirmPlan(planned.task.id) is RunOutcome.Completed)
+        val oldPlan = store.getPlan(planned.task.id)!!
+
+        // 新计划：唯一改名（查一下快递），同工具、无其他竞争 → 唯一匹配 → 继承 DONE
+        val loop2 = AgentLoop(
+            router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                ModelResponse(text = "完成", providerId = "s", modelId = "s"),
+            )))),
+            tools = ToolRegistry(listOf(tool("list_courier"))),
+            store = store,
+            policy = PolicyEngine(),
+            planner = PlanSolver(ModelRouter(providers = listOf(ScriptedProvider(listOf(
+                ModelResponse(text = """{"steps":[{"title":"查一下快递","dependsOn":[],"toolHint":"list_courier"}]}""",
+                    providerId = "s", modelId = "s"),
+                ModelResponse(text = "done", providerId = "s", modelId = "s"),
+            ))), clock = { 1_000L }),
+        )
+        loop2.replan(planned.task.id, "整理行程")
+
+        val newPlan = store.getPlan(planned.task.id)!!
+        assertEquals("唯一改名 → 正常继承 DONE", PlanStepStatus.DONE, newPlan.steps[0].status)
+        assertEquals("执行结果保留", oldPlan.steps[0].result, newPlan.steps[0].result)
     }
 
     @Test fun `多工具调用不覆盖此前 DONE`() = runBlocking {

@@ -138,7 +138,7 @@ class PlanCallMappingTest {
 
     // ---------------------------------------------------------------- 四轮：映射一对一
 
-    @Test fun `一个旧 DONE 步骤面对两个相似新步骤只有一个继承`() {
+    @Test fun `一个旧 DONE 步骤面对两个相似新步骤两者均不继承`() {
         val oldSteps = listOf(
             step("查快递", tool = "list_courier", status = PlanStepStatus.DONE, result = "8899"),
         )
@@ -147,9 +147,18 @@ class PlanCallMappingTest {
             PlanStep(id = "n2", title = "查一下快递", toolHint = "list_courier"),
         )
         val matched = PlanGate.matchSteps(oldSteps, newSteps)
-        assertEquals("一对一：只能有一个继承", 1, matched.size)
-        assertEquals("8899", matched.getValue("n1").result)
-        assertFalse("第二个不能重复继承同一个旧步骤", matched.containsKey("n2"))
+        assertEquals("双方都有歧义 → 均不继承", 0, matched.size)
+    }
+
+    @Test fun `两个旧 DONE 步骤面对一个新步骤不继承`() {
+        val oldSteps = listOf(
+            step("查快递", tool = "list_courier", status = PlanStepStatus.DONE),
+            step("查一下快递", tool = "list_courier", status = PlanStepStatus.DONE),
+        )
+        val newSteps = listOf(
+            PlanStep(id = "n1", title = "查快递", toolHint = "list_courier"),
+        )
+        assertTrue("新步骤有两个旧候选 → 歧义不继承", PlanGate.matchSteps(oldSteps, newSteps).isEmpty())
     }
 
     @Test fun `两个旧 DONE 步骤面对两个新步骤正常一对一`() {
@@ -165,6 +174,25 @@ class PlanCallMappingTest {
         assertEquals(2, matched.size)
         assertEquals(PlanStepStatus.DONE, matched.getValue("n1").status)
         assertEquals(PlanStepStatus.DONE, matched.getValue("n2").status)
+    }
+
+    @Test fun `改变新旧步骤列表顺序结果不变`() {
+        val oldA = listOf(
+            step("查快递", tool = "list_courier", status = PlanStepStatus.DONE),
+            step("建提醒", tool = "create_reminder", status = PlanStepStatus.DONE),
+        )
+        val newA = listOf(
+            PlanStep(id = "n1", title = "查快递", toolHint = "list_courier"),
+            PlanStep(id = "n2", title = "建提醒", toolHint = "create_reminder"),
+        )
+        val reversedOld = oldA.reversed()
+        val reversedNew = newA.reversed()
+        assertEquals(
+            "顺序无关：结果一致",
+            PlanGate.matchSteps(oldA, newA),
+            PlanGate.matchSteps(reversedOld, reversedNew),
+        )
+        assertEquals(2, PlanGate.matchSteps(oldA, newA).size)
     }
 
     @Test fun `候选标题相似但依赖不同不继承`() {
