@@ -261,8 +261,11 @@ class SqlAgentStore(private val db: Db) : AgentStore {
 
     override fun claimToolExecution(exec: ToolExecution): ToolExecution? {
         if (exec.state != ToolExecState.RUNNING) return null
+        // 规则与 InMemoryAgentStore.claimToolExecution 逐条一致：
+        // 首跑 attempts 必须正好 1；重试必须严格 = 旧值 + 1；其它状态不允许认领。
+        if (exec.attempts < 1) return null
         val sql = db.writableDatabase
-        if (exec.attempts <= 1) {
+        if (exec.attempts == 1) {
             val cv = ContentValues().apply {
                 put(Db.COL_TX_ID, exec.executionId)
                 put(Db.COL_TX_TASK, exec.taskId)

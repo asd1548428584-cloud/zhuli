@@ -8,6 +8,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.ConcurrentHashMap
@@ -698,30 +699,35 @@ class AgentExecutionClosureTest {
     fun `终态与暂停任务的重复入口行为`() = runBlocking {
         counts.clear()
         val store = InMemoryAgentStore()
-        val loop = loopOf(
+        // 每个场景用**独立剧本**：剧本是按索引回放的，共用会让后面的场景拿到"最终答复"、
+        // 根本不发工具调用（这不是被测行为，是测试替身耗尽）。
+        fun newLoop() = loopOf(
             store,
             ProviderScript(resp("", listOf(call("c1", "list_courier"))), resp("查到了")),
             listOf(countingTool("list_courier")),
         )
 
         // 1) 正常跑完 → 再 run 一次只能是"已完成"，不重复执行
+        val loop1 = newLoop()
         val done = store.create(AgentTask(id = "t-done", goal = "g", status = TaskStatus.PENDING))
-        assertTrue(loop.run(done.id) is RunOutcome.Completed)
+        assertTrue(loop1.run(done.id) is RunOutcome.Completed)
         assertEquals(1, countOf("list_courier"))
-        assertTrue("已完成任务再跑不重复执行", loop.run(done.id) is RunOutcome.Completed)
+        assertTrue("已完成任务再跑不重复执行", loop1.run(done.id) is RunOutcome.Completed)
         assertEquals(1, countOf("list_courier"))
         assertFalse("t-done" in AgentCoordinator.executingTasks())
 
         // 2) 取消后 → 再 run 得到 Cancelled，不执行任何工具
+        val loop2 = newLoop()
         val cancelled = store.create(AgentTask(id = "t-cancel", goal = "g", status = TaskStatus.PENDING))
-        loop.cancel(cancelled.id, "不做了")
-        assertTrue(loop.run(cancelled.id) is RunOutcome.Cancelled)
+        loop2.cancel(cancelled.id, "不做了")
+        assertTrue(loop2.run(cancelled.id) is RunOutcome.Cancelled)
         assertEquals("取消后不得执行", 1, countOf("list_courier"))
         assertFalse("t-cancel" in AgentCoordinator.executingTasks())
 
         // 3) 暂停（未开始）→ 可以继续执行
+        val loop3 = newLoop()
         val paused = store.create(AgentTask(id = "t-paused", goal = "g", status = TaskStatus.PAUSED))
-        assertTrue(loop.run(paused.id) is RunOutcome.Completed)
+        assertTrue(loop3.run(paused.id) is RunOutcome.Completed)
         assertEquals(2, countOf("list_courier"))
         assertFalse("t-paused" in AgentCoordinator.executingTasks())
     }
@@ -762,6 +768,56 @@ class AgentExecutionClosureTest {
                 store.steps(task.id).any { it.content.contains(case.expectText) },
             )
         }
+    }
+
+    // ---------------------------------------------------------------- 认领规则（替身与真库必须一致）
+
+    private fun claimExec(key: String, attempts: Int, state: ToolExecState = ToolExecState.RUNNING) =
+        ToolExecution(
+            executionId = "e-claim", taskId = "t-claim", tool = "list_weather", args = "{}",
+            idemKey = key, state = state, attempts = attempts, createdAt = 1L, updatedAt = attempts.toLong(),
+        )
+
+    @Test
+    fun `认领规则：首跑 attempts 必须正好是 1`() {
+        val store = InMemoryAgentStore()
+        assertNull("没有历史记录时 attempts=2 不能凭空首跑", store.claimToolExecution(claimExec("k-first", 2)))
+        assertNull("attempts=0 不是合法首跑", store.claimToolExecution(claimExec("k-first", 0)))
+        assertNotNull("attempts=1 应认领成功", store.claimToolExecution(claimExec("k-first", 1)))
+    }
+
+    @Test
+    fun `认领规则：重试必须严格递增 1`() {
+        val store = InMemoryAgentStore()
+        store.beginToolExecution(claimExec("k-retry", 1, ToolExecState.FAILED))
+        assertNull("不递增（1→1）必须失败", store.claimToolExecution(claimExec("k-retry", 1)))
+        assertNull("跳号（1→3）必须失败", store.claimToolExecution(claimExec("k-retry", 3)))
+        val ok = store.claimToolExecution(claimExec("k-retry", 2))
+        assertNotNull("1→2 应成功", ok)
+        assertEquals(2, ok!!.attempts)
+        assertEquals(ToolExecState.RUNNING, ok.state)
+        assertNull("已推进到 2 后再拿 2 也不能成功", store.claimToolExecution(claimExec("k-retry", 2)))
+    }
+
+    @Test
+    fun `认领规则：两个竞争者只有一个成功`() {
+        val store = InMemoryAgentStore()
+        store.beginToolExecution(claimExec("k-race", 1, ToolExecState.CANCELLED))
+        val first = store.claimToolExecution(claimExec("k-race", 2))
+        val second = store.claimToolExecution(claimExec("k-race", 2))
+        assertNotNull("先到的应成功", first)
+        assertNull("后到的必须失败", second)
+    }
+
+    @Test
+    fun `认领规则：UNKNOWN 与 SUCCEEDED 不允许重新认领`() {
+        val store = InMemoryAgentStore()
+        store.beginToolExecution(claimExec("k-unknown", 1, ToolExecState.UNKNOWN))
+        assertNull("UNKNOWN 绝不重试", store.claimToolExecution(claimExec("k-unknown", 2)))
+        store.beginToolExecution(claimExec("k-succeeded", 1, ToolExecState.SUCCEEDED))
+        assertNull("SUCCEEDED 不再认领", store.claimToolExecution(claimExec("k-succeeded", 2)))
+        store.beginToolExecution(claimExec("k-running", 1, ToolExecState.RUNNING))
+        assertNull("RUNNING 不允许被抢占", store.claimToolExecution(claimExec("k-running", 2)))
     }
 
     // ---------------------------------------------------------------- 幂等状态语义

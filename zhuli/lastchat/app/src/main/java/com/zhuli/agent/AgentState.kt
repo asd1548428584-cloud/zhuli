@@ -366,19 +366,29 @@ class InMemoryAgentStore : AgentStore {
 
     /**
      * 批次4 二轮：CAS 认领。整段在 [Synchronized] 里，等价于"读-判-写"原子完成。
+     *
+     * 规则必须与 [SqlAgentStore.claimToolExecution] **逐条一致**（测试替身不能比生产库宽松）：
+     * - 首次认领：attempts 必须正好是 1（0 或跳号都不是合法首跑）；
+     * - 重试认领：历史状态只能是 FAILED / CANCELLED，且 attempts 必须**严格等于**旧值 + 1；
+     * - RUNNING / UNKNOWN / SUCCEEDED 一律不允许再认领。
      */
     @Synchronized
     override fun claimToolExecution(exec: ToolExecution): ToolExecution? {
         if (exec.state != ToolExecState.RUNNING) return null
+        if (exec.attempts < 1) return null
         val existing = execs[exec.idemKey]
         if (existing == null) {
+            // 没有历史记录 = 首次执行：只有 attempts == 1 才是合法的首跑
+            if (exec.attempts != 1) return null
             execs[exec.idemKey] = exec
             return exec
         }
         // 只有"明确没造成副作用"的历史才允许重试
         if (existing.state != ToolExecState.FAILED && existing.state != ToolExecState.CANCELLED) return null
-        // 别人已经推进过 attempts（并发重试）→ 认领失败
-        if (existing.attempts >= exec.attempts) return null
+        // 脏数据（旧记录 attempts < 1）不能按重试处理，否则会与 SQLite 的"插入冲突"行为分叉
+        if (existing.attempts < 1) return null
+        // 必须严格 +1：跳号、不递增、被别的竞争者抢先推进过 → 一律失败
+        if (exec.attempts != existing.attempts + 1) return null
         val claimed = exec.copy(executionId = existing.executionId, createdAt = existing.createdAt)
         execs[exec.idemKey] = claimed
         return claimed

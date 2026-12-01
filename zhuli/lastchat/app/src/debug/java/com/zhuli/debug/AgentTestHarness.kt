@@ -47,7 +47,7 @@ import java.util.concurrent.atomic.AtomicLong
  * adb shell am broadcast -a com.zhuli.debug.TEST --es cmd status
  * adb shell run-as lastchat.rikkafork.cocolal.dev cat files/agent_test/status.json
  * ```
- * 命令：setup / run / approve / deny / pause / resume / cancel / status / list
+ * 命令：setup / run / plan / confirm / approve / deny / pause / resume / cancel / status / list
  */
 
 private const val TAG = "zhuli.agenttest"
@@ -85,6 +85,15 @@ class ScriptedTestProvider : ModelProvider {
     private fun final(text: String) = ModelResponse(text = text, providerId = capabilities.providerId, modelId = capabilities.modelId)
     private fun calls(vararg c: ToolCall) = ModelResponse(text = "", toolCalls = c.toList(), providerId = capabilities.providerId, modelId = capabilities.modelId)
     private fun tc(name: String, argsJson: String) = ToolCall(id = id(), name = name, arguments = argsJson)
+
+    /** 批次4：规划器请求的 tag 固定是 "planner"（见 PlanSolver），与执行轮次分开计数。 */
+    private val plannerTag = "planner"
+
+    /** 计划里的一步（批次4 计划链路验证用）。 */
+    private fun stepJson(title: String, tool: String, dependsOn: List<String> = emptyList()) =
+        """{"title":"$title","dependsOn":[${dependsOn.joinToString(",") { "\"$it\"" }}],"toolHint":"$tool"}"""
+
+    private fun planJson(vararg steps: String) = """{"steps":[${steps.joinToString(",")}]}"""
 
     /**
      * 场景注册表。key = 场景名。
@@ -205,6 +214,63 @@ class ScriptedTestProvider : ModelProvider {
             { nonce -> "测试任务：local_only @$nonce" },
             { _ -> { _, _ -> throw ModelError(ModelError.Kind.FATAL, "local_only 任务不应到达云端脚本后端") } }
         ),
+
+        // ---- 批次4：规划链路（plan 命令 → startWithPlanning → confirm 命令 → 执行） ----
+
+        // 两步计划：查（只读）→ 写（审批）。turn 0 由规划器消费（tag=planner）。
+        "plan_two_steps" to ScenarioDef(
+            { nonce -> "测试任务：plan_two_steps @$nonce" },
+            { _ -> { req, turn ->
+                if (req.tag == plannerTag) {
+                    ModelResponse(
+                        text = planJson(stepJson("查A", "test_read"), stepJson("写B", "test_note", listOf("查A"))),
+                        providerId = capabilities.providerId, modelId = capabilities.modelId,
+                    )
+                } else when (turn) {
+                    0 -> calls(tc("test_read", """{"query":"plan-A"}"""))
+                    1 -> calls(tc("test_note", """{"text":"plan-B"}"""))
+                    else -> final("两步计划完成")
+                }
+            } }
+        ),
+
+        // 三步连续写操作：三个不同 op → 每次都要审批（验证剩余队列逐级收缩、不丢不重）
+        "plan_three_writes" to ScenarioDef(
+            { nonce -> "测试任务：plan_three_writes @$nonce" },
+            { _ -> { req, turn ->
+                if (req.tag == plannerTag) {
+                    ModelResponse(
+                        text = planJson(
+                            stepJson("写一", "test_note"),
+                            stepJson("写二", "test_note2", listOf("写一")),
+                            stepJson("写三", "test_note3", listOf("写二")),
+                        ),
+                        providerId = capabilities.providerId, modelId = capabilities.modelId,
+                    )
+                } else when (turn) {
+                    0 -> calls(tc("test_note", """{"text":"w1"}"""))
+                    1 -> calls(tc("test_note2", """{"text":"w2"}"""))
+                    2 -> calls(tc("test_note3", """{"text":"w3"}"""))
+                    else -> final("三步写操作全部完成")
+                }
+            } }
+        ),
+
+        // 第一步失败 → 下游依赖必须 BLOCKED，最终结果要写清失败与阻断
+        "plan_fail_blocked" to ScenarioDef(
+            { nonce -> "测试任务：plan_fail_blocked @$nonce" },
+            { _ -> { req, turn ->
+                if (req.tag == plannerTag) {
+                    ModelResponse(
+                        text = planJson(stepJson("查A", "test_boom"), stepJson("整理B", "test_read", listOf("查A"))),
+                        providerId = capabilities.providerId, modelId = capabilities.modelId,
+                    )
+                } else when (turn) {
+                    0 -> calls(tc("test_boom", """{"query":"x"}"""))
+                    else -> final("尽力了")
+                }
+            } }
+        ),
     )
 }
 
@@ -225,6 +291,23 @@ fun buildMockTools(): List<RegisteredTool> = listOf(
     ) { raw ->
         val t = try { JSONObject(raw.ifBlank { "{}" }).optString("text") } catch (t: Throwable) { "" }
         ToolResult.ok("note ok：$t")
+    },
+    // 批次4：不同 op 的写工具 —— 用来验证"连续三次审批"，同 op 会被同类免问放行
+    RegisteredTool(
+        ToolSpec("test_note2", "测试：写本地（独立 op，必问）",
+            """{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"""),
+        Risk.WRITE_LOCAL, "test_note2",
+    ) { raw ->
+        val t = try { JSONObject(raw.ifBlank { "{}" }).optString("text") } catch (t: Throwable) { "" }
+        ToolResult.ok("note2 ok：$t")
+    },
+    RegisteredTool(
+        ToolSpec("test_note3", "测试：写本地（独立 op，必问）",
+            """{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"""),
+        Risk.WRITE_LOCAL, "test_note3",
+    ) { raw ->
+        val t = try { JSONObject(raw.ifBlank { "{}" }).optString("text") } catch (t: Throwable) { "" }
+        ToolResult.ok("note3 ok：$t")
     },
     RegisteredTool(
         ToolSpec("test_boom", "测试：必定失败",
@@ -279,6 +362,13 @@ class AgentTestReceiver : BroadcastReceiver() {
         when (cmd) {
             "setup" -> setup(ctx)
             "run" -> runScenario(ctx, intent)
+            // 批次4：规划链路（生成计划 → 用户确认 → 执行）
+            "plan" -> runScenario(ctx, intent, planning = true)
+            "confirm" -> control(intent) { id ->
+                val r = ZhuliAgentRuntime.confirmPlan(id)
+                "confirm:${r.javaClass.simpleName}" +
+                    ((r as? com.zhuli.agent.RunOutcome.Failed)?.let { "：${it.error}" } ?: "")
+            }
             "approve" -> control(intent) { id -> ZhuliAgentRuntime.approve(id, true) ; "approved" }
             "deny" -> control(intent) { id -> ZhuliAgentRuntime.approve(id, false) ; "denied" }
             "pause" -> control(intent) { id -> ZhuliAgentRuntime.pause(id)?.let { "paused:${it.status}" } ?: "pause返回空" }
@@ -325,7 +415,7 @@ class AgentTestReceiver : BroadcastReceiver() {
         }
     }
 
-    private suspend fun runScenario(ctx: Context, intent: Intent) {
+    private suspend fun runScenario(ctx: Context, intent: Intent, planning: Boolean = false) {
         setup(ctx)
         val scenario = intent.getStringExtra("scenario") ?: run { AgentTestState.lastError = "缺 scenario"; return }
         val p = AgentTestState.provider!!
@@ -340,13 +430,31 @@ class AgentTestReceiver : BroadcastReceiver() {
         // 找到新任务的 id：goal 精确匹配（dedupeKey == goal.trim()）
         AgentTestState.scope.launch {
             try {
-                val outcome = ZhuliAgentRuntime.start(goal, origin = "test", localOnly = localOnly, sessionId = session)
-                val detail = when (outcome) {
-                    is com.zhuli.agent.RunOutcome.Failed -> "：${outcome.error}"
-                    else -> ""
+                val label: String = if (planning) {
+                    val o = ZhuliAgentRuntime.startWithPlanning(
+                        goal, origin = "test", localOnly = localOnly, sessionId = session,
+                    )
+                    when (o) {
+                        is com.zhuli.agent.AgentLoop.StartOutcome.Planned -> {
+                            AgentTestState.taskByScenario[scenario] = o.task.id
+                            "Planned(待确认)"
+                        }
+                        is com.zhuli.agent.AgentLoop.StartOutcome.NeedsInfo -> {
+                            AgentTestState.taskByScenario[scenario] = o.task.id
+                            "NeedsInfo"
+                        }
+                        is com.zhuli.agent.AgentLoop.StartOutcome.Ran -> o.outcome.javaClass.simpleName
+                    }
+                } else {
+                    val outcome = ZhuliAgentRuntime.start(goal, origin = "test", localOnly = localOnly, sessionId = session)
+                    val detail = when (outcome) {
+                        is com.zhuli.agent.RunOutcome.Failed -> "：${outcome.error}"
+                        else -> ""
+                    }
+                    outcome.javaClass.simpleName + detail
                 }
-                AgentTestState.outcomeByScenario["${scenario}@$nonce"] = outcome.javaClass.simpleName + detail
-                zhuli("测试任务结束：$scenario → ${outcome.javaClass.simpleName}$detail")
+                AgentTestState.outcomeByScenario["${scenario}@$nonce"] = label
+                zhuli("测试任务结束：$scenario → $label")
             } catch (t: Throwable) {
                 AgentTestState.outcomeByScenario["${scenario}@$nonce"] = "THROWN:${t.message}"
             }
@@ -406,6 +514,25 @@ class AgentTestReceiver : BroadcastReceiver() {
             o.put("pendingRisk", t.pendingRisk)
             o.put("phase", t.phase)
             o.put("localOnly", t.localOnly)
+            // 批次4：计划状态与步骤状态（验证"计划与任务状态一致""下游 BLOCKED"必需）
+            ZhuliAgentRuntime.store.getPlan(t.id)?.let { plan ->
+                val po = JSONObject()
+                po.put("status", plan.status.name)
+                po.put("goal", plan.goal)
+                val ps = JSONArray()
+                for (st in plan.steps) {
+                    ps.put(
+                        JSONObject()
+                            .put("title", st.title)
+                            .put("tool", st.toolHint)
+                            .put("status", st.status.name)
+                            .put("result", st.result.take(80))
+                            .put("error", st.error.take(80))
+                    )
+                }
+                po.put("steps", ps)
+                o.put("plan", po)
+            }
             val steps = JSONArray()
             for (s in ZhuliAgentRuntime.store.steps(t.id)) {
                 val so = JSONObject()
