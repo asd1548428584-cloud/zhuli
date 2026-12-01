@@ -261,4 +261,41 @@ class ShareEntryActivityTest {
         assertEquals(0, db().recent(10).size)
         assertFalse(activity.isFinishing)
     }
+
+    // ---------------------------------------------------------------- 栈顶转发
+
+    @Test
+    fun `系统投递到 RouteActivity 的原始分享会转回专用入口`() {
+        val incoming = send("栈顶转发 CaseZ https://example.com/p?token=abcdefghijk", "主题Z").apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = android.content.ClipData.newRawUri(
+                "f", android.net.Uri.parse("content://media/external/images/media/7"),
+            )
+        }
+
+        val forward = me.rerere.rikkahub.buildShareForwardIntent(ctx, incoming)
+
+        assertEquals(ShareWithCharacterActivity::class.java.name, forward.component?.className)
+        assertEquals(Intent.ACTION_SEND, forward.action)
+        assertEquals("text/plain", forward.type)
+        assertEquals("栈顶转发 CaseZ https://example.com/p?token=abcdefghijk",
+            forward.getStringExtra(Intent.EXTRA_TEXT))
+        assertEquals("主题Z", forward.getStringExtra(Intent.EXTRA_SUBJECT))
+        assertTrue("URI 授权必须跟着转发",
+            forward.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+        assertNotNull("ClipData 不能丢", forward.clipData)
+    }
+
+    @Test
+    fun `转发给专用入口后仍走统一链路入库并打开聊天`() {
+        val incoming = send("转发后入库 CaseY")
+        val forward = me.rerere.rikkahub.buildShareForwardIntent(ctx, incoming)
+        Robolectric.buildActivity(ShareWithCharacterActivity::class.java, forward).setup()
+        pump()
+
+        assertNotNull("转发后的分享没入库", awaitText("CaseY"))
+        val routed = awaitStartedActivity()
+        assertNotNull("转发后没有打开聊天", routed)
+        assertEquals(RouteActivity::class.java.name, routed!!.component?.className)
+    }
 }

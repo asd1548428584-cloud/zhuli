@@ -1,5 +1,6 @@
 package me.rerere.rikkahub
 
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -120,14 +121,28 @@ import me.rerere.rikkahub.service.EXTRA_SPONTANEOUS_RELATION
 import me.rerere.rikkahub.service.ChatPersistenceMode
 import me.rerere.rikkahub.data.model.getInitialMessageNodes
 import me.rerere.rikkahub.ui.activity.QuickAskContinuationData
+import me.rerere.rikkahub.ui.activity.ShareWithCharacterActivity
 import me.rerere.rikkahub.ui.activity.readQuickAskContinuationData
 import me.rerere.rikkahub.ui.activity.seedQuickAskChat
+import me.rerere.rikkahub.share.copyShareGrantFlagsFrom
 import me.rerere.rikkahub.utils.navigateToChatPage
 import org.koin.android.ext.android.inject
 import me.rerere.rikkahub.utils.fileSizeToString
 import kotlin.uuid.Uuid
 
 private const val TAG = "RouteActivity"
+
+/**
+ * 系统把第三方分享投递给栈顶 RouteActivity 时，用它转回专用分享入口。
+ * 单独抽出来供 JVM 测试断言 action / type / extras / 授权 flags / ClipData 全部保留。
+ */
+internal fun buildShareForwardIntent(context: Context, incoming: Intent): Intent =
+    Intent(context, ShareWithCharacterActivity::class.java).apply {
+        action = incoming.action
+        type = incoming.type
+        putExtras(incoming)
+        copyShareGrantFlagsFrom(incoming)
+    }
 
 private fun String?.toUuidOrNull(): Uuid? =
     this?.let { raw -> runCatching { Uuid.parse(raw) }.getOrNull() }
@@ -660,6 +675,17 @@ class RouteActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         android.util.Log.d(TAG, "onNewIntent called")
+
+        // 批次5 补强：第三方 App 连续分享时，系统可能把 ACTION_SEND 直接投递给
+        // 当前栈顶的 RouteActivity（am start 返回 START_DELIVERED_TO_TOP），而不是
+        // 专用的分享入口。RouteActivity 只认解析后的 payload，原始分享会被静默丢掉。
+        // 这里把原始分享转给分享入口：入库、附件授权、打开聊天仍走那一条统一链路。
+        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
+            android.util.Log.i(TAG, "forward raw share intent to ShareWithCharacterActivity")
+            startActivity(buildShareForwardIntent(this, intent))
+            return
+        }
+
         val conversationIdText = intent.getStringExtra(EXTRA_CONVERSATION_ID)
         val assistantIdText = intent.getStringExtra(EXTRA_ASSISTANT_ID)
         android.util.Log.d(TAG, "Intent extras: conversationId=$conversationIdText, assistantId=$assistantIdText")
