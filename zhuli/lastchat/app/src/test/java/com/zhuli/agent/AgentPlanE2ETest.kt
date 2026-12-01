@@ -303,26 +303,37 @@ class AgentPlanE2ETest {
     }
 
     /** 场景 A 的循环体：A 审批 → B 审批 → C（同一批 remainingCalls 连续审批）。 */
-    private fun tripleApprovalLoop(store: InMemoryAgentStore, execCount: HashMap<String, Int>): AgentLoop =
-        AgentLoop(
+    /**
+     * 同一批模型响应返回三个调用：A、B、C。
+     *
+     * - allNeedApproval=false（第六轮场景 A/B）：A、B 是 create_reminder（写），C 是 list_courier（只读）；
+     * - allNeedApproval=true（七轮真三连审批）：A、B、C 是三个**不同 op** 的写操作
+     *   （create_reminder / set_alarm / send_note）—— WRITE_LOCAL 同类免问，
+     *   同 op 的第二个调用不会再次审批；不同 op 才会每次都 ASK。
+     */
+    private fun tripleApprovalLoop(
+        store: InMemoryAgentStore,
+        execCount: HashMap<String, Int>,
+        allNeedApproval: Boolean = false,
+    ): AgentLoop {
+        val thirdName = if (allNeedApproval) "send_note" else "list_courier"
+        val secondName = "set_alarm"   // 与 A 不同 op：否则 WRITE_LOCAL 同类免问，B 不会再次审批
+        val thirdTitle = if (allNeedApproval) "发通知" else "查快递"
+        val secondTitle = "设闹钟"
+
+        return AgentLoop(
             router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
-                // **同一批**模型响应返回三个调用：A(create_reminder) B(create_reminder) C(list_courier)
                 modelCalls(
                     call("c1", "create_reminder"),
-                    call("c2", "create_reminder"),
-                    call("c3", "list_courier"),
+                    call("c2", secondName),
+                    call("c3", thirdName),
                 ),
                 ModelResponse(text = "完成", providerId = "s", modelId = "s"),
             )))),
             tools = ToolRegistry(listOf(
-                RegisteredTool(
-                    ToolSpec("create_reminder", "建提醒", """{"type":"object","properties":{}}"""),
-                    Risk.WRITE_LOCAL, "reminder",
-                    execute = {
-                        execCount.merge("create_reminder", 1) { a, b -> a + b }
-                        ToolResult.ok("提醒已建")
-                    },
-                ),
+                writeTool("create_reminder", "建提醒", "reminder", execCount),
+                writeTool(secondName, secondTitle, "op-$secondName", execCount),
+                writeTool(thirdName, thirdTitle, "op-$thirdName", execCount),
                 RegisteredTool(
                     ToolSpec("list_courier", "查快递", """{"type":"object","properties":{}}"""),
                     Risk.READ_ONLY, "read",
@@ -335,14 +346,37 @@ class AgentPlanE2ETest {
             store = store,
             policy = PolicyEngine(),
             planner = PlanSolver(ModelRouter(providers = listOf(ScriptedProvider(listOf(
-                ModelResponse(text = """{"steps":[
-                    {"title":"建提醒一","dependsOn":[],"toolHint":"create_reminder"},
-                    {"title":"建提醒二","dependsOn":["建提醒一"],"toolHint":"create_reminder"},
-                    {"title":"查快递","dependsOn":["建提醒二"],"toolHint":"list_courier"}]}""",
+                ModelResponse(text = planJsonFor(allNeedApproval, thirdName, thirdTitle),
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
             ))), clock = { 1_000L }),
         )
+    }
+
+    /** WRITE_LOCAL 测试工具（不同 op 各自需要审批）。 */
+    private fun writeTool(
+        name: String,
+        desc: String,
+        op: String,
+        execCount: HashMap<String, Int>,
+    ) = RegisteredTool(
+        ToolSpec(name, desc, """{"type":"object","properties":{}}"""),
+        Risk.WRITE_LOCAL, op,
+        execute = {
+            execCount.merge(name, 1) { a, b -> a + b }
+            ToolResult.ok("$desc 完成")
+        },
+    )
+
+    /** 三步计划的 JSON（第二步恒为 set_alarm；第三步按 allNeedApproval 切换）。 */
+    private fun planJsonFor(
+        allNeedApproval: Boolean,
+        thirdName: String,
+        thirdTitle: String,
+    ): String = """{"steps":[
+        {"title":"建提醒一","dependsOn":[],"toolHint":"create_reminder"},
+        {"title":"设闹钟","dependsOn":["建提醒一"],"toolHint":"set_alarm"},
+        {"title":"$thirdTitle","dependsOn":["设闹钟"],"toolHint":"$thirdName"}]}"""
 
     @Test fun `连续两次审批后第三项不丢失`() = runBlocking {
         val store = InMemoryAgentStore()
@@ -369,30 +403,64 @@ class AgentPlanE2ETest {
         // 批准 B → 执行 B；C（只读）正常执行完成
         val done = loop.approve(planned.task.id, allow = true)
         assertTrue("C 执行后任务完成", done is RunOutcome.Completed)
-        assertEquals("create_reminder 只执行两次（A、B）", 2, execCount["create_reminder"] ?: 0)
-        assertEquals("list_courier 只执行一次", 1, execCount["list_courier"] ?: 0)
+        assertEquals("create_reminder 只执行一次（A）", 1, execCount["create_reminder"] ?: 0)
+        assertEquals("set_alarm 只执行一次（B）", 1, execCount["set_alarm"] ?: 0)
+        assertEquals("list_courier 只执行一次（C）", 1, execCount["list_courier"] ?: 0)
 
         val plan = store.getPlan(planned.task.id)!!
         assertEquals("建提醒一 DONE", PlanStepStatus.DONE, plan.steps[0].status)
-        assertEquals("建提醒二 DONE", PlanStepStatus.DONE, plan.steps[1].status)
+        assertEquals("设闹钟 DONE", PlanStepStatus.DONE, plan.steps[1].status)
         assertEquals("查快递 DONE", PlanStepStatus.DONE, plan.steps[2].status)
     }
 
-    @Test fun `连续三项均需审批队列逐级收缩`() = runBlocking {
+    /**
+     * 七轮 P1：**真正三项都需要审批**的逐级收缩 ——
+     * A、B、C 全部是 create_reminder（同一批模型响应返回），
+     * 每次批准后都真的出现下一次审批（不是直接完成）。
+     */
+    @Test fun `连续三项均需审批队列逐级收缩且第三次真的出现`() = runBlocking {
         val store = InMemoryAgentStore()
         val execCount = HashMap<String, Int>()
-        val loop = tripleApprovalLoop(store, execCount)
+        val loop = tripleApprovalLoop(store, execCount, allNeedApproval = true)
 
         val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
-        assertTrue(loop.confirmPlan(planned.task.id) is RunOutcome.Suspended)
-        // A 批准 → B 挂起（剩余 [B→C] 收缩为 [C]）
-        assertTrue(loop.approve(planned.task.id, allow = true) is RunOutcome.Suspended)
+
+        // 1) 初次执行 A → 挂起；剩余队列 [B, C]
+        val first = loop.confirmPlan(planned.task.id)
+        assertTrue("A 需要审批 → 挂起", first is RunOutcome.Suspended)
+        val t0 = store.get(planned.task.id)!!
+        assertEquals("初次审批剩余 [B,C]", listOf("c2", "c3"),
+            CallCodec.decode(t0.pendingApproval!!.remainingCallsJson).map { it.id })
+        assertEquals("A 未执行", 0, execCount["create_reminder"] ?: 0)
+
+        // 2) 批准 A → A 执行；B 挂起；剩余队列必须收缩为 [C]
+        val afterA = loop.approve(planned.task.id, allow = true)
+        assertTrue("A 批准后 B 需要审批 → 再次挂起", afterA is RunOutcome.Suspended)
+        assertEquals("A 只执行一次", 1, execCount["create_reminder"] ?: 0)
         val t1 = store.get(planned.task.id)!!
-        assertEquals("A 审批后剩余 [C]", listOf("c3"), CallCodec.decode(t1.pendingApproval!!.remainingCallsJson).map { it.id })
-        // B 批准 → C 执行完成
-        assertTrue(loop.approve(planned.task.id, allow = true) is RunOutcome.Completed)
-        assertEquals("三项各执行一次", 2, execCount["create_reminder"] ?: 0)
-        assertEquals(1, execCount["list_courier"] ?: 0)
+        assertEquals("第二次审批（DB 真实记录）剩余 [C]", listOf("c3"),
+            CallCodec.decode(t1.pendingApproval!!.remainingCallsJson).map { it.id })
+
+        // 3) 批准 B → B 执行；C 挂起；剩余队列必须为空
+        val afterB = loop.approve(planned.task.id, allow = true)
+        assertTrue("B 批准后 C 需要审批 → 第三次挂起（不是直接完成）", afterB is RunOutcome.Suspended)
+        assertEquals("B 只执行一次", 1, execCount["set_alarm"] ?: 0)
+        val t2 = store.get(planned.task.id)!!
+        assertTrue("第三次审批（DB 真实记录）剩余队列为空",
+            CallCodec.decode(t2.pendingApproval!!.remainingCallsJson).isEmpty())
+
+        // 4) 批准 C → C 执行；任务完成
+        val done = loop.approve(planned.task.id, allow = true)
+        assertTrue("C 批准后任务完成", done is RunOutcome.Completed)
+        assertEquals("A 只执行一次", 1, execCount["create_reminder"] ?: 0)
+        assertEquals("B 只执行一次", 1, execCount["set_alarm"] ?: 0)
+        assertEquals("C 只执行一次", 1, execCount["send_note"] ?: 0)
+
+        // 5) 三个计划步骤最终都 DONE
+        val plan = store.getPlan(planned.task.id)!!
+        assertEquals("建提醒一 DONE", PlanStepStatus.DONE, plan.steps[0].status)
+        assertEquals("设闹钟 DONE", PlanStepStatus.DONE, plan.steps[1].status)
+        assertEquals("发通知 DONE", PlanStepStatus.DONE, plan.steps[2].status)
     }
 
     @Test fun `中间步骤被拒绝后后续不自动执行`() = runBlocking {
