@@ -123,6 +123,7 @@ class AgentPlanStoreTest {
             "INSERT INTO zhuli_agent_task(id,goal,status,created_at,updated_at,dedupe_key,origin," +
                 "step_count,local_only) VALUES('old2','旧任务B','FAILED',2000,2100,'k2','brief',0,0)"
         )
+        raw.version = 18   // 前置：真实 v18 库的 user_version
         assertEquals("前置：升级前必须是 v18", 18, userVersion(raw))
         assertFalse("前置：v18 不该有 plan_json 列", hasColumn(raw, "zhuli_agent_task", "plan_json"))
         raw.close()
@@ -151,8 +152,8 @@ class AgentPlanStoreTest {
 
         val b = store.get("old2")
         assertNotNull("旧任务 B 不能丢", b)
-        assertEquals(TaskStatus.FAILED, b.status)
-        assertFalse("local_only 应为 false", b.localOnly)
+        assertEquals(TaskStatus.FAILED, b!!.status)
+        assertFalse("local_only 应为 false", b!!.localOnly)
 
         // ---- 4) 新列可读写；旧行默认"无计划"
         assertNull("旧任务升级后应无计划", store.getPlan("old1"))

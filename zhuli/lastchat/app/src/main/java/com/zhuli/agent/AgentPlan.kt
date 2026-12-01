@@ -131,7 +131,9 @@ object PlanJson {
         val lenient = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
         val tree = runCatching { lenient.parseToJsonElement(raw) }.getOrNull() ?: return null
         val fixed = fixLegacyEnums(tree)
-        return runCatching { json.decodeFromJsonElement<AgentPlan>(fixed) }.getOrNull()
+        // 显式 serializer：成员函数 decodeFromJsonElement(deserializer, element) 会遮蔽
+        // reified 扩展（编译报参数错），直接给 serializer 最稳
+        return runCatching { json.decodeFromJsonElement(AgentPlan.serializer(), fixed) }.getOrNull()
     }
 
     /** 旧步骤状态 → 新步骤状态；未知返回 null（调用方保守处理）。 */

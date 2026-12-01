@@ -103,10 +103,14 @@ class PlanSolverTest {
     }
 
     @Test fun `重新规划保留已完成步骤`() = runBlocking {
-        val json = planJson(step("查快递") + "," + step("建提醒", toolHint = "create_reminder"))
+        val json = planJson(step("查快递", toolHint = "list_courier") + "," + step("建提醒", toolHint = "create_reminder"))
         val solver = PlanSolver(routerFor(json))
+        val oldSteps = listOf(
+            PlanStep(id = "查快递", title = "查快递", toolHint = "list_courier",
+                status = PlanStepStatus.DONE),
+        )
         val plan = solver.solve(
-            PlanSolver.Input(goal = "x", doneStepIds = setOf("查快递")),
+            PlanSolver.Input(goal = "x", oldSteps = oldSteps),
             toolNames = setOf("list_courier", "create_reminder"),
         )
         assertNotNull(plan)

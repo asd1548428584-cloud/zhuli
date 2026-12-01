@@ -6,6 +6,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -91,12 +92,9 @@ class AgentPlanCancelAndReplanTest {
         val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val plan = store.getPlan(planned.task.id)!!
         // 人为把"查天气"标完成
-        store.setPlan(
-            planned.task.id,
-            plan.copy(steps = plan.steps.mapIndexed { i, s ->
-                if (i == 0) s.copy(status = PlanStepStatus.DONE, result = "晴") else s
-            ),
-        )
+        val doneSteps = plan.steps.toMutableList()
+        doneSteps[0] = doneSteps[0].copy(status = PlanStepStatus.DONE, result = "晴")
+        store.setPlan(planned.task.id, plan.copy(steps = doneSteps))
 
         // 第二版：标题改成"查一下天气"，但同一工具 —— 应保留 DONE
         val loop2 = loop(store, reply = """{"steps":[

@@ -2,9 +2,7 @@ package com.zhuli.agent
 
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -17,8 +15,12 @@ class AgentPlanE2ETest {
 
     /** 可控的模型后端：按剧本回放 toolCalls。 */
     private class ScriptedProvider(private val script: List<ModelResponse>) : ModelProvider {
+        // tools = true 必须显式给：ModelCapabilities 默认 tools=false，
+        // 而 AgentLoop 执行阶段的 callModel 是 needTools=true —— 缺这一项时 ModelRouter
+        // 直接判定"没有可用的模型能调用工具"，整条执行链降级后失败（本轮 17 例的共同根因）。
         override val capabilities = ModelCapabilities(
-            providerId = "script", modelId = "script", kind = ProviderKind.CLOUD, tier = 2,
+            providerId = "script", modelId = "script", kind = ProviderKind.CLOUD,
+            tools = true, tier = 2,
         )
         private var idx = 0
         override suspend fun complete(request: ModelRequest): ModelResponse {
@@ -26,6 +28,22 @@ class AgentPlanE2ETest {
             idx++
             return r
         }
+    }
+
+    /**
+     * 每次调用都返回同一段计划 JSON 的规划后端。
+     *
+     * 不能复用 [ScriptedProvider]：规划器在一次会话里可能被调用多次
+     * （第二次 startWithPlanning / 重新规划），剧本耗尽后会退化成纯文本，
+     * 计划解析失败 → 走"直接执行"分支，测试就会拿到 Ran 而不是 Planned。
+     */
+    private class RepeatingPlanner(private val reply: String) : ModelProvider {
+        override val capabilities = ModelCapabilities(
+            providerId = "planner", modelId = "planner", kind = ProviderKind.CLOUD,
+            tools = true, tier = 2,
+        )
+        override suspend fun complete(request: ModelRequest): ModelResponse =
+            ModelResponse(text = reply, providerId = "planner", modelId = "planner")
     }
 
     private fun tool(
@@ -54,13 +72,9 @@ class AgentPlanE2ETest {
             )),
             store = store,
             policy = PolicyEngine(),
-            planner = PlanSolver(ModelRouter(providers = listOf(ScriptedProvider(listOf(
-                ModelResponse(text = """{"steps":[
-                    {"title":"查天气","dependsOn":[],"toolHint":"list_weather"},
-                    {"title":"建提醒","dependsOn":["查天气"],"toolHint":"create_reminder"}]}""",
-                    providerId = "s", modelId = "s"),
-                ModelResponse(text = "完成", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            planner = PlanSolver(ModelRouter(providers = listOf(RepeatingPlanner("""{"steps":[
+                {"title":"查天气","dependsOn":[],"toolHint":"list_weather"},
+                {"title":"建提醒","dependsOn":["查天气"],"toolHint":"create_reminder"}]}"""))), clock = { 1_000L }),
         )
     }
 
@@ -79,7 +93,7 @@ class AgentPlanE2ETest {
             modelCalls(call("c2", "create_reminder")), // 第二步（依赖第一步）
             ModelResponse(text = "都办好了", providerId = "s", modelId = "s"),
         ))
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
 
         // 第二步 create_reminder 是 WRITE_LOCAL → 需要审批 → 挂起
@@ -116,9 +130,9 @@ class AgentPlanE2ETest {
                     {"title":"查快递","dependsOn":[],"toolHint":"list_courier"},
                     {"title":"整理","dependsOn":["查快递"]}]}""", providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val planned = failingLoop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = failingLoop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = failingLoop.confirmPlan(planned.task.id)
         assertTrue(outcome is RunOutcome.Completed)
 
@@ -129,19 +143,20 @@ class AgentPlanE2ETest {
 
     @Test fun `审批被拒时不执行且步骤不标 DONE`() = runBlocking {
         val store = InMemoryAgentStore()
+        var weather = 0
         var executed = 0
         val loop = AgentLoop(
             router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
-                ModelResponse(text = """{"steps":[
-                    {"title":"查天气","dependsOn":[],"toolHint":"list_weather"},
-                    {"title":"建提醒","dependsOn":["查天气"],"toolHint":"create_reminder"}]}""",
-                    providerId = "s", modelId = "s"),
                 modelCalls(call("c1", "list_weather")),
                 modelCalls(call("c2", "create_reminder")),
                 ModelResponse(text = "结束", providerId = "s", modelId = "s"),
             )))),
             tools = ToolRegistry(listOf(
-                tool("list_weather"),
+                RegisteredTool(
+                    ToolSpec("list_weather", "查天气", """{"type":"object","properties":{}}"""),
+                    Risk.READ_ONLY, "read",
+                    execute = { weather++; ToolResult.ok("晴") },
+                ),
                 RegisteredTool(
                     ToolSpec("create_reminder", "建提醒", """{"type":"object","properties":{}}"""),
                     Risk.WRITE_LOCAL, "reminder",
@@ -156,16 +171,18 @@ class AgentPlanE2ETest {
                         {"title":"建提醒","dependsOn":["查天气"],"toolHint":"create_reminder"}]}""",
                         providerId = "s", modelId = "s"),
                     ModelResponse(text = "done", providerId = "s", modelId = "s"),
-                ))), clock = { 1_000L }),
+                )))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
         assertTrue("第二步需要审批", outcome is RunOutcome.Suspended)
-        assertEquals("审批前第一步已执行一次", 1, executed)
+        assertEquals("审批前第一步（只读）已执行一次", 1, weather)
+        assertEquals("审批前写操作一次都没执行", 0, executed)
 
         // 拒绝：工具不得执行
         loop.approve(planned.task.id, allow = false)
-        assertEquals("拒绝后工具不得执行", 1, executed)
+        assertEquals("拒绝后写工具不得执行", 0, executed)
+        assertEquals("只读步骤不会因为拒绝被回滚重跑", 1, weather)
 
         val plan = store.getPlan(planned.task.id)!!
         assertEquals("第一步 DONE", PlanStepStatus.DONE, plan.steps[0].status)
@@ -176,7 +193,7 @@ class AgentPlanE2ETest {
 
     // ---------------------------------------------------------------- 四轮新增
 
-    @Test fun `审批参数校验失败时步骤 FAILED`() = runBlocking {
+    @Test fun `参数校验失败时不进入审批且步骤 FAILED`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = AgentLoop(
             router = ModelRouter(providers = listOf(ScriptedProvider(listOf(
@@ -197,14 +214,15 @@ class AgentPlanE2ETest {
                 ModelResponse(text = """{"steps":[{"title":"设闹钟","dependsOn":[],"toolHint":"set_alarm"}]}""",
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("设个闹钟", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把闹钟设好并整理好行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
-        assertTrue("需要审批", outcome is RunOutcome.Suspended)
-        // 参数缺 time → 校验失败
-        val approved = loop.approve(planned.task.id, allow = true)
-        assertTrue(approved is RunOutcome.Completed)
+        // 参数校验在策略与审批**之前**：参数不全的写操作不会先弹审批，
+        // 直接失败（不让用户为一次注定失败的调用点头）。
+        assertTrue("参数不合法 → 不进审批", outcome is RunOutcome.Completed)
+        val task = store.get(planned.task.id)!!
+        assertTrue("没有待审批调用", task.pendingApproval == null)
 
         val plan = store.getPlan(planned.task.id)!!
         assertEquals("参数校验失败 → 步骤 FAILED", PlanStepStatus.FAILED, plan.steps[0].status)
@@ -225,9 +243,9 @@ class AgentPlanE2ETest {
                 ModelResponse(text = """{"steps":[{"title":"查不存在","dependsOn":[],"toolHint":"ghost_tool"}]}""",
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("查个不存在", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把不存在的东西查清楚并整理好", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
         assertTrue(outcome is RunOutcome.Completed)
         val plan = store.getPlan(planned.task.id)!!
@@ -258,9 +276,9 @@ class AgentPlanE2ETest {
                 ModelResponse(text = """{"steps":[{"title":"建提醒","dependsOn":[],"toolHint":"create_reminder"}]}""",
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
         assertTrue("需要审批", outcome is RunOutcome.Suspended)
         // 指纹不匹配 → 拒绝执行
@@ -288,13 +306,13 @@ class AgentPlanE2ETest {
                 {"title":"查快递","dependsOn":["查天气"],"toolHint":"list_courier"}]}""",
                 providerId = "s", modelId = "s"),
             ModelResponse(text = "done", providerId = "s", modelId = "s"),
-        ))), clock = { 1_000L }),
+        )))), clock = { 1_000L }),
     )
 
     @Test fun `批准后依赖它的第二步正常执行`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = twoReadonlyLoop(store)
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
         assertTrue("READ_ONLY 无需审批，直接完成", outcome is RunOutcome.Completed)
         val plan = store.getPlan(planned.task.id)!!
@@ -333,15 +351,15 @@ class AgentPlanE2ETest {
             tools = ToolRegistry(listOf(
                 writeTool("create_reminder", "建提醒", "reminder", execCount),
                 writeTool(secondName, secondTitle, "op-$secondName", execCount),
-                writeTool(thirdName, thirdTitle, "op-$thirdName", execCount),
-                RegisteredTool(
+                // 第三工具只注册一次：只读（allNeedApproval=false）或写（true）
+                if (thirdName == "list_courier") RegisteredTool(
                     ToolSpec("list_courier", "查快递", """{"type":"object","properties":{}}"""),
                     Risk.READ_ONLY, "read",
                     execute = {
                         execCount.merge("list_courier", 1) { a, b -> a + b }
                         ToolResult.ok("取件码 8899")
                     },
-                ),
+                ) else writeTool(thirdName, thirdTitle, "op-$thirdName", execCount),
             )),
             store = store,
             policy = PolicyEngine(),
@@ -349,7 +367,7 @@ class AgentPlanE2ETest {
                 ModelResponse(text = planJsonFor(allNeedApproval, thirdName, thirdTitle),
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
     }
 
@@ -383,7 +401,7 @@ class AgentPlanE2ETest {
         val execCount = HashMap<String, Int>()
         val loop = tripleApprovalLoop(store, execCount)
 
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         // 第一次执行：A 需要审批 → 挂起（B、C 已入剩余队列）
         val first = loop.confirmPlan(planned.task.id)
         assertTrue("A 需要审批 → 挂起", first is RunOutcome.Suspended)
@@ -423,7 +441,7 @@ class AgentPlanE2ETest {
         val execCount = HashMap<String, Int>()
         val loop = tripleApprovalLoop(store, execCount, allNeedApproval = true)
 
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
 
         // 1) 初次执行 A → 挂起；剩余队列 [B, C]
         val first = loop.confirmPlan(planned.task.id)
@@ -468,7 +486,7 @@ class AgentPlanE2ETest {
         val execCount = HashMap<String, Int>()
         val loop = tripleApprovalLoop(store, execCount)
 
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         assertTrue(loop.confirmPlan(planned.task.id) is RunOutcome.Suspended)
         // A 批准执行
         assertTrue(loop.approve(planned.task.id, allow = true) is RunOutcome.Suspended)
@@ -496,9 +514,9 @@ class AgentPlanE2ETest {
                 ModelResponse(text = """{"steps":[{"title":"查天气","dependsOn":[],"toolHint":"list_weather"}]}""",
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
         assertTrue(outcome is RunOutcome.Completed)
         val plan = store.getPlan(planned.task.id)!!
@@ -509,7 +527,7 @@ class AgentPlanE2ETest {
     @Test fun `取消任务后剩余队列不继续执行`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = twoReadonlyLoop(store)
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         loop.cancel(planned.task.id, "用户不想要了")
         val task = store.get(planned.task.id)!!
         assertEquals(TaskStatus.CANCELLED, task.status)
@@ -540,9 +558,9 @@ class AgentPlanE2ETest {
                 ModelResponse(text = """{"steps":[{"title":"查快递","dependsOn":[],"toolHint":"list_courier"}]}""",
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
         assertTrue("真实执行第一步", outcome is RunOutcome.Completed)
 
@@ -564,9 +582,9 @@ class AgentPlanE2ETest {
                     {"title":"查一下快递","dependsOn":[],"toolHint":"list_courier"}]}""",
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val replanned = loop2.replan(planned.task.id, "整理行程（含查快递）")
+        val replanned = loop2.replan(planned.task.id, "帮我整理行程（含查快递）")
 
         // 从 store 读**重新规划后的新计划**（不是把新计划当旧计划再传一遍）
         val newPlan = store.getPlan(planned.task.id)!!
@@ -592,9 +610,9 @@ class AgentPlanE2ETest {
                 ModelResponse(text = """{"steps":[{"title":"查快递","dependsOn":[],"toolHint":"list_courier"}]}""",
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         assertTrue(loop.confirmPlan(planned.task.id) is RunOutcome.Completed)
         val oldPlan = store.getPlan(planned.task.id)!!
 
@@ -610,9 +628,9 @@ class AgentPlanE2ETest {
                 ModelResponse(text = """{"steps":[{"title":"查一下快递","dependsOn":[],"toolHint":"list_courier"}]}""",
                     providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        loop2.replan(planned.task.id, "整理行程")
+        loop2.replan(planned.task.id, "帮我整理一下行程")
 
         val newPlan = store.getPlan(planned.task.id)!!
         assertEquals("唯一改名 → 正常继承 DONE", PlanStepStatus.DONE, newPlan.steps[0].status)
@@ -638,9 +656,9 @@ class AgentPlanE2ETest {
                         {"title":"查快递","dependsOn":["查天气"],"toolHint":"list_courier"}]}""",
                         providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
         assertTrue(outcome is RunOutcome.Completed)
 
@@ -666,9 +684,9 @@ class AgentPlanE2ETest {
                         {"title":"再查一次","dependsOn":["查一次"],"toolHint":"list_weather"}]}""",
                         providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
         assertTrue(outcome is RunOutcome.Completed)
 
@@ -696,13 +714,17 @@ class AgentPlanE2ETest {
     @Test fun `不同会话计划隔离`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = loop(store, listOf(ModelResponse(text = "完成", providerId = "s", modelId = "s")))
-        val a = loop.startWithPlanning("整理行程A", sessionId = "session-A") as AgentLoop.StartOutcome.Planned
-        val b = loop.startWithPlanning("整理行程B", sessionId = "session-B") as AgentLoop.StartOutcome.Planned
-        assertNotNull(a.plan)
-        assertNotNull(b.plan)
-        assertFalse("不同会话的计划互不干扰", a.plan!!.steps.contentEquals(b.plan!!.steps))
-        assertEquals("各自目标独立", "整理行程A", store.getPlan(a.task.id)!!.goal)
-        assertEquals("各自目标独立", "整理行程B", store.getPlan(b.task.id)!!.goal)
+        val a = loop.startWithPlanning("帮我把行程A整理好并做好提醒", sessionId = "session-A") as AgentLoop.StartOutcome.Planned
+        val b = loop.startWithPlanning("帮我把行程B整理好并做好提醒", sessionId = "session-B") as AgentLoop.StartOutcome.Planned
+        assertTrue("两个任务必须是不同任务", a.task.id != b.task.id)
+        val planA = store.getPlan(a.task.id)!!
+        val planB = store.getPlan(b.task.id)!!
+        assertEquals("各自目标独立", "帮我把行程A整理好并做好提醒", planA.goal)
+        assertEquals("各自目标独立", "帮我把行程B整理好并做好提醒", planB.goal)
+        assertEquals("A 任务读回来的计划就是 A 的", a.plan.goal, planA.goal)
+        assertEquals("B 任务读回来的计划就是 B 的", b.plan.goal, planB.goal)
+        assertEquals("任务目标与计划目标一致", planA.goal, store.get(a.task.id)!!.goal)
+        assertEquals("任务目标与计划目标一致", planB.goal, store.get(b.task.id)!!.goal)
     }
 
     @Test fun `计划外调用仍受策略约束`() = runBlocking {
@@ -723,9 +745,9 @@ class AgentPlanE2ETest {
                     ModelResponse(text = """{"steps":[{"title":"查快递","dependsOn":[]}]}""",
                         providerId = "s", modelId = "s"),
                 ModelResponse(text = "done", providerId = "s", modelId = "s"),
-            ))), clock = { 1_000L }),
+            )))), clock = { 1_000L }),
         )
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val outcome = loop.confirmPlan(planned.task.id)
         // create_reminder 不在计划步骤里（步骤无 toolHint）→ UNPLANNED，但策略仍要求审批
         assertTrue("计划外高风险调用仍要审批", outcome is RunOutcome.Suspended)

@@ -132,12 +132,14 @@ class PlanSolver(
         // 同一组操作）才能继承 DONE。**不再接受 doneStepIds 直传** —— 那会绕过映射条件，
         // 让"标题相同但工具不同/依赖变了"的旧步骤错误继承 DONE。
         // doneStepIds 字段保留在 Input 里仅为兼容旧调用方，validate 一律忽略。
-        val mappedDone = if (input.oldSteps.isEmpty()) emptySet()
+        // 五轮 P1：不仅继承 DONE 状态，还继承**执行结果摘要**与错误
+        // （重新规划不能丢掉"这一步已经做完了、结果是什么"的历史记录）
+        val mappedDone = if (input.oldSteps.isEmpty()) emptyMap()
         else PlanGate.matchSteps(
             input.oldSteps,
             byTitle.values.toList(),
-        ).filterValues { it.status == PlanStepStatus.DONE }.keys
-        val oldDoneIds = mappedDone
+        ).filterValues { it.status == PlanStepStatus.DONE }
+        val oldDoneIds: Map<String, PlanStep> = mappedDone
         byTitle.values.forEachIndexed { i, step ->
             val deps = ArrayList<String>()
             for (d in step.dependsOn) {
@@ -146,12 +148,20 @@ class PlanSolver(
                 if (byTitle.keys.indexOf(d) >= i) return null         // 后向引用 = 潜在环
                 deps.add(d)
             }
+            val matchedOld = oldDoneIds[step.id]
             val status = when {
-                // 重新规划：程序映射命中且旧步骤已完成 → 继承 DONE（结果/记录保留）
-                step.id in oldDoneIds -> PlanStepStatus.DONE
+                // 重新规划：程序映射命中且旧步骤已完成 → 继承 DONE + 结果摘要
+                matchedOld != null -> PlanStepStatus.DONE
                 else -> PlanStepStatus.PENDING
             }
-            out.add(step.copy(dependsOn = deps, status = status))
+            out.add(
+                step.copy(
+                    dependsOn = deps,
+                    status = status,
+                    result = matchedOld?.result ?: step.result,
+                    error = matchedOld?.error ?: step.error,
+                ),
+            )
         }
 
         return plan.copy(

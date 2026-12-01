@@ -131,10 +131,18 @@ object GoalParser {
             return out
         }
 
-        // 动作 + 缺对象："帮我安排一下""弄个提醒" —— 没说什么提醒
-        if ((text.contains("安排") || text.contains("弄个") || text.contains("搞个")) &&
-            !text.containsAny("会议", "生日", "航班", "快递", "体检", "还款", "缴费", "出差", "旅行", "学习", "复习")
-        ) {
+        // 动作 + 缺对象："帮我安排一下""弄个提醒" —— 没说什么提醒。
+        // 判定要同时满足下面几条，避免把正常请求变成追问：
+        //   ① 含"安排/安排一下/弄个/搞个"这类空动作；
+        //   ② 不含具体名词（会议/票/闹钟/提醒…）；
+        //   ③ 不含"安排好/弄好/搞定"这类**完成语**（那是结果描述，不是含糊请求）；
+        //   ④ 整句足够短（≤14 字）—— 长句子自带上下文，不该再问。
+        val completionWords = listOf("安排好", "安排到位", "弄好", "搞定", "处理好", "做好")
+        val hasCompletion = completionWords.any { text.contains(it) }
+        val vagueArrange = text.contains("安排") && !hasCompletion &&
+            !text.containsAny("会议", "生日", "航班", "快递", "体检", "还款", "缴费", "出差", "旅行", "学习", "复习", "票", "闹钟", "提醒")
+        val vagueMarker = (text.contains("安排一下") || text.contains("弄个") || text.contains("搞个")) && !hasCompletion
+        if ((vagueArrange || vagueMarker) && text.length <= 14) {
             out.add("想安排什么？给我一点具体信息。")
         }
         return out

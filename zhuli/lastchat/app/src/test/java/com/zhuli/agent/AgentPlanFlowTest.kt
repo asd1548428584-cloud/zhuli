@@ -55,7 +55,7 @@ class AgentPlanFlowTest {
         val store = InMemoryAgentStore()
         val loop = loop(store, reply = null)   // 规划器不可用
 
-        val outcome = loop.startWithPlanning("帮我整理下周的旅行计划", sessionId = "s1")
+        val outcome = loop.startWithPlanning("帮我把下周的旅行计划整理好并做好提醒", sessionId = "s1")
 
         assertTrue("应走执行路径而不是返回计划", outcome is AgentLoop.StartOutcome.Ran)
         val ran = outcome as AgentLoop.StartOutcome.Ran
@@ -71,9 +71,9 @@ class AgentPlanFlowTest {
     fun `规划失败不会丢用户目标`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = loop(store, reply = null)
-        loop.startWithPlanning("帮我订周五的票", sessionId = "s1")
+        loop.startWithPlanning("帮我把周五晚上的票订好并安排好", sessionId = "s1")
         val task = store.recent().first()
-        assertEquals("目标必须原样保留", "帮我订周五的票", task.goal)
+        assertEquals("目标必须原样保留", "帮我把周五晚上的票订好并安排好", task.goal)
     }
 
     @Test
@@ -89,9 +89,9 @@ class AgentPlanFlowTest {
     fun `同会话同目标重复请求仍走去重`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = loop(store, reply = planReply(stepJson("查快递", "list_courier")))
-        val first = loop.startWithPlanning("整理行程", sessionId = "s1")
+        val first = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1")
         assertTrue(first is AgentLoop.StartOutcome.Planned)
-        val second = loop.startWithPlanning("整理行程", sessionId = "s1")
+        val second = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1")
         assertTrue("第二次应被去重", second is AgentLoop.StartOutcome.Ran)
         assertTrue((second as AgentLoop.StartOutcome.Ran).outcome is RunOutcome.AlreadyActive)
     }
@@ -113,7 +113,7 @@ class AgentPlanFlowTest {
     fun `拒绝计划后计划进入 REJECTED 且任务取消`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = loop(store, reply = planReply(stepJson("建提醒", "create_reminder")))
-        val planned = loop.startWithPlanning("安排一个提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把提醒建好并整理好行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
 
         val after = loop.rejectPlan(planned.task.id, "用户拒绝")
 
@@ -129,7 +129,7 @@ class AgentPlanFlowTest {
     fun `重复确认计划不会重复执行`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = loop(store, reply = planReply(stepJson("查快递", "list_courier")))
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         store.setPlan(planned.task.id, store.getPlan(planned.task.id)!!.copy(status = PlanStatus.ACTIVE))
         val second = loop.confirmPlan(planned.task.id)
         assertTrue("已在跑必须返回 AlreadyActive", second is RunOutcome.AlreadyActive)
@@ -143,7 +143,7 @@ class AgentPlanFlowTest {
         val reply = """{"steps":[{"title":"订票","dependsOn":[],"toolHint":"book_flight"}],
             "openQuestions":["你要去哪？"]}"""
         val loop = loop(store, reply = reply)
-        val outcome = loop.startWithPlanning("帮我订票", sessionId = "s1")
+        val outcome = loop.startWithPlanning("帮我订周五的票并整理好行程", sessionId = "s1")
 
         assertTrue("应返回待补充信息", outcome is AgentLoop.StartOutcome.NeedsInfo)
         val task = (outcome as AgentLoop.StartOutcome.NeedsInfo).task
@@ -156,7 +156,7 @@ class AgentPlanFlowTest {
         val store = InMemoryAgentStore()
         val reply = """{"steps":[{"title":"订票","dependsOn":[]}],"openQuestions":["去哪？"]}"""
         val loop = loop(store, reply = reply)
-        val task = (loop.startWithPlanning("帮我订票", sessionId = "s1") as AgentLoop.StartOutcome.NeedsInfo).task
+        val task = (loop.startWithPlanning("帮我订周五的票并整理好行程", sessionId = "s1") as AgentLoop.StartOutcome.NeedsInfo).task
 
         val outcome = loop.confirmPlan(task.id)
         assertTrue("必须有信息才能执行", outcome is RunOutcome.Failed)
@@ -169,7 +169,7 @@ class AgentPlanFlowTest {
         val store = InMemoryAgentStore()
         val withQ = """{"steps":[{"title":"订票","dependsOn":[]}],"openQuestions":["去哪？"]}"""
         val loop = loop(store, reply = withQ)
-        val task = (loop.startWithPlanning("帮我订票", sessionId = "s1") as AgentLoop.StartOutcome.NeedsInfo).task
+        val task = (loop.startWithPlanning("帮我订周五的票并整理好行程", sessionId = "s1") as AgentLoop.StartOutcome.NeedsInfo).task
 
         // 换一个不再提问的后端（模拟"结合回答重新生成"）
         val loop2 = loop(store, reply = planReply(stepJson("订票", "book_flight")))
@@ -178,7 +178,7 @@ class AgentPlanFlowTest {
         assertNotNull("应生成新计划", updated)
         assertEquals("信息齐了应回到 DRAFT 等确认", PlanStatus.DRAFT, updated!!.status)
         assertTrue("问题应已清空", updated.openQuestions.isEmpty())
-        assertEquals("目标不该被回答污染", "帮我订票", store.get(task.id)!!.goal)
+        assertEquals("目标不该被回答污染", "帮我订周五的票并整理好行程", store.get(task.id)!!.goal)
     }
 
     // ---------------------------------------------------------------- 重新规划
@@ -187,12 +187,12 @@ class AgentPlanFlowTest {
     fun `重新规划保留已完成步骤`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = loop(store, reply = planReply(stepJson("查快递", "list_courier"), stepJson("建提醒", "create_reminder")))
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         // 人为把第一步标完成
         val p = store.getPlan(planned.task.id)!!
-        store.setPlan(planned.task.id, p.copy(steps = p.steps.mapIndexed { i, s ->
-            if (i == 0) s.copy(status = PlanStepStatus.DONE) else s
-        }))
+        val doneSteps = p.steps.toMutableList()
+        doneSteps[0] = doneSteps[0].copy(status = PlanStepStatus.DONE)
+        store.setPlan(planned.task.id, p.copy(steps = doneSteps))
 
         val replanned = loop.replan(planned.task.id, "整理行程，但提醒放到晚上")
 
@@ -205,7 +205,7 @@ class AgentPlanFlowTest {
     fun `重新规划失败时保留旧计划`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = loop(store, reply = planReply(stepJson("查快递", "list_courier")))
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val before = store.getPlan(planned.task.id)!!
 
         val noPlanner = loop(store, reply = null)
@@ -217,7 +217,7 @@ class AgentPlanFlowTest {
     fun `计划调整有次数上限不会无限重试`() = runBlocking {
         val store = InMemoryAgentStore()
         val loop = loop(store, reply = planReply(stepJson("查快递", "list_courier")))
-        val planned = loop.startWithPlanning("整理行程", sessionId = "s1") as AgentLoop.StartOutcome.Planned
+        val planned = loop.startWithPlanning("帮我把行程整理好并做好提醒", sessionId = "s1") as AgentLoop.StartOutcome.Planned
         val p = store.getPlan(planned.task.id)!!
         store.setPlan(planned.task.id, p.copy(adjustCount = AgentLoop.MAX_PLAN_ADJUST))
         assertNull("达到上限后不再自动调整", loop.adjustPlan(planned.task.id))

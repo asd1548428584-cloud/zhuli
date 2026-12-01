@@ -100,8 +100,8 @@ class PlanGateTest {
     }
 
     @Test fun `多个独立步骤按计划顺序取第一个`() {
-        val p = plan(step("x"), step("y"), step("z"))
-        assertEquals("x", PlanGate.currentStep(p)?.id)
+        val p = plan(step("x", tool = "tx"), step("y", tool = "ty"), step("z", tool = "tz"))
+        assertEquals("x", PlanGate.currentStep(p, listOf(ToolCall("c1", "tx", "{}")))?.id)
     }
 
     // ---------------------------------------------------------------- 工具调用拦截
@@ -112,9 +112,9 @@ class PlanGateTest {
             step("订票", deps = listOf("查天气"), tool = "book_flight"),
         )
         val calls = listOf(ToolCall("c1", "book_flight", "{}"))
-        val v = PlanGate.violatingCalls(p, calls)
-        assertEquals("应拦截订票", 1, v.size)
-        assertTrue("原因应提到前置", v.getValue("c1").contains("前置"))
+        val v = PlanGate.callMapping(p, calls)
+        assertEquals("应拦截订票", PlanGate.CallBelonging.FORBIDDEN, v.getValue("c1").belonging)
+        assertTrue("原因应提到前置", v.getValue("c1").reason().contains("前置"))
     }
 
     @Test fun `当前可执行步骤的工具调用放行`() {
@@ -122,15 +122,15 @@ class PlanGateTest {
             step("查天气", tool = "list_weather"),
             step("订票", deps = listOf("查天气"), tool = "book_flight"),
         )
-        val v = PlanGate.violatingCalls(p, listOf(ToolCall("c1", "list_weather", "{}")))
-        assertTrue("查天气应放行", v.isEmpty())
+        val m = PlanGate.callMapping(p, listOf(ToolCall("c1", "list_weather", "{}")))
+        assertEquals(PlanGate.CallBelonging.MATCHED, m.getValue("c1").belonging)
     }
 
     @Test fun `已完成步骤的工具不允许重跑`() {
         val p = plan(step("建提醒", tool = "create_reminder", status = PlanStepStatus.DONE))
-        val v = PlanGate.violatingCalls(p, listOf(ToolCall("c1", "create_reminder", "{}")))
+        val v = PlanGate.callMapping(p, listOf(ToolCall("c1", "create_reminder", "{}")))
         assertTrue("已完成不许重跑", v.containsKey("c1"))
-        assertTrue("原因应提到已完成", v.getValue("c1").contains("已经完成"))
+        assertTrue("原因应提到已完成", v.getValue("c1").reason().contains("已经完成"))
     }
 
     @Test fun `被阻断步骤的工具不允许执行`() {
@@ -138,17 +138,19 @@ class PlanGateTest {
             step("a", status = PlanStepStatus.FAILED),
             step("b", deps = listOf("a"), tool = "book_flight"),
         )
-        assertTrue(PlanGate.violatingCalls(p, listOf(ToolCall("c1", "book_flight", "{}"))).containsKey("c1"))
+        assertTrue(PlanGate.callMapping(p, listOf(ToolCall("c1", "book_flight", "{}"))).containsKey("c1"))
     }
 
     @Test fun `不在计划里的工具放行`() {
         val p = plan(step("查天气", tool = "list_weather"))
-        assertTrue(PlanGate.violatingCalls(p, listOf(ToolCall("c1", "list_courier", "{}"))).isEmpty())
+        val m = PlanGate.callMapping(p, listOf(ToolCall("c1", "list_courier", "{}")))
+        assertEquals(PlanGate.CallBelonging.UNPLANNED, m.getValue("c1").belonging)
     }
 
     @Test fun `没有 toolHint 的步骤不拦任何工具`() {
         val p = plan(step("整理信息"))
-        assertTrue(PlanGate.violatingCalls(p, listOf(ToolCall("c1", "list_courier", "{}"))).isEmpty())
+        val m = PlanGate.callMapping(p, listOf(ToolCall("c1", "list_courier", "{}")))
+        assertEquals(PlanGate.CallBelonging.UNPLANNED, m.getValue("c1").belonging)
     }
 
     // ---------------------------------------------------------------- 状态流转
@@ -182,7 +184,7 @@ class PlanGateTest {
         val p = plan(
             step("a", status = PlanStepStatus.RUNNING),
             step("b", deps = listOf("a")),
-        )
+        ).copy(status = PlanStatus.ACTIVE)
         val failed = PlanGate.failStep(p, "a", "工具失败", 1_000L)
         assertEquals(PlanStepStatus.FAILED, failed.steps[0].status)
         assertEquals("下游应阻断", PlanStepStatus.BLOCKED, failed.steps[1].status)

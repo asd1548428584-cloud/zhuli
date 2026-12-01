@@ -179,7 +179,11 @@ object PlanGate {
             s.status.executable && s.id !in blockedIds && depsSatisfied(plan, s)
         }
         if (candidates.isEmpty()) return null
-        // 精确匹配 toolHint；找不到 → 不推进任何步骤（保守）
+        if (calls.isEmpty()) {
+            // 没有调用上下文：只有**唯一**可执行候选才推进（多个则歧义，不猜）
+            return if (candidates.size == 1) candidates[0] else null
+        }
+        // 有调用：精确匹配 toolHint；找不到 → 不推进任何步骤（保守）
         return candidates.firstOrNull { s -> calls.any { it.name == s.toolHint } }
     }
 

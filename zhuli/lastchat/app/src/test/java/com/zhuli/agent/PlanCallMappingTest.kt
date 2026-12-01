@@ -17,7 +17,10 @@ class PlanCallMappingTest {
         deps: List<String> = emptyList(),
         tool: String = "",
         status: PlanStepStatus = PlanStepStatus.PENDING,
-    ) = PlanStep(id = id, title = id, dependsOn = deps, toolHint = tool, status = status)
+        result: String = "",
+    ) = PlanStep(
+        id = id, title = id, dependsOn = deps, toolHint = tool, status = status, result = result,
+    )
 
     private fun plan(vararg steps: PlanStep) = AgentPlan(goal = "g", steps = steps.toList())
 
