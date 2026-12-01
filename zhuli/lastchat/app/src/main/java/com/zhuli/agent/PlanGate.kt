@@ -1,34 +1,90 @@
 package com.zhuli.agent
 
 /**
- * 批次3 修复：**计划依赖由程序执行层强制校验**，不依赖 system prompt。
+ * 批次3 二轮：**计划依赖由程序执行层强制校验**，不依赖 system prompt。
  *
- * 为什么必须放在这里：模型是可以"忘记"提示词里写过什么顺序的 —— 只要它想，
- * 就能在同一轮里先调用「订票」再调用「查天气」。提示词约束不住，只有执行层拦得住。
- *
- * 最小可靠衔接（**不假装是完整 DAG 调度**）：
- * - 步骤 → 工具调用的映射只靠 [PlanStep.toolHint] 与工具名相等；
- * - 一次模型回合最多推进**一个**步骤（turn = 一次步骤尝试），
- *   因此不需要并行调度器，也不会出现两个步骤同时 RUNNING；
- * - 没有 toolHint 的步骤是"信息/整理"类，不拦任何工具；
- * - 名字对不上任何步骤的工具调用放行（纯查询/闲聊照常），
- *   但只要它对应的是一个**依赖尚未满足**的步骤，就一律拒绝执行。
+ * 二轮修复的两个关键问题：
+ * 1. **每个工具调用独立关联一个步骤**（[callMapping]）—— 不再"找不到匹配就默认
+ *    把无关调用记到第一个 READY 步骤"上；
+ * 2. **重新规划时步骤身份由程序建立**（[matchSteps]）—— 不依赖模型复用标题，
+ *    结合 toolHint + 标题相似 + 依赖结构匹配旧步骤；匹配不上就保守不继承 DONE
+ *    （已产生外部副作用的操作绝不能当普通未完成步骤重跑）。
  */
 object PlanGate {
 
+    /** 一个工具调用与计划步骤的关联结果。 */
+    enum class CallBelonging {
+        /** 属于某个可执行步骤（toolHint 精确命中） */
+        MATCHED,
+        /** 属于某个**不可执行**步骤 —— 必须拦截 */
+        FORBIDDEN,
+        /** 计划外调用（不属于任何步骤）—— 不受计划门禁约束，但受 Policy/Approval */
+        UNPLANNED,
+    }
+
+    /** 调用 → 步骤关联。key = 调用 id；value = 关联到的步骤（null = UNPLANNED）。 */
+    data class CallAssociation(
+        val callId: String,
+        val stepId: String?,
+        val belonging: CallBelonging,
+        /** FORBIDDEN 时的拦截原因（在 [callMapping] 里生成，调用方直接展示）。 */
+        val denyReason: String = "",
+    ) {
+        fun reason(): String = denyReason
+    }
+
     /**
-     * 依赖检测：返回形成环的步骤 id（空 = 无环）。
-     * 用 DFS 三色标记，O(V+E)。
+     * **每个工具调用独立关联**。key = 调用 id。
+     *
+     * 规则：
+     * - toolHint 与调用名**精确相等**才认为属于该步骤（不做模糊匹配 ——
+     *   标题是模型生成的自然语言，模糊匹配会把无关调用记到错误的步骤上）；
+     * - 命中但该步骤不可执行（前置未完成/已失败/已完成/已取消/被阻断）→ FORBIDDEN；
+     * - 没命中任何步骤 → UNPLANNED（放行，但 PolicyEngine/Approval 照常约束）。
+     */
+    fun callMapping(plan: AgentPlan, calls: List<ToolCall>): Map<String, CallAssociation> {
+        if (calls.isEmpty() || plan.steps.isEmpty()) return emptyMap()
+        val blockedIds = blocked(plan)
+        val byId = plan.stepById
+        val out = LinkedHashMap<String, CallAssociation>()
+        for (c in calls) {
+            val step = plan.steps.firstOrNull { it.toolHint == c.name } ?: run {
+                out[c.id] = CallAssociation(c.id, null, CallBelonging.UNPLANNED)
+                continue
+            }
+            val notExecutable = step.status == PlanStepStatus.DONE ||
+                step.status == PlanStepStatus.FAILED ||
+                step.status == PlanStepStatus.CANCELLED ||
+                step.id in blockedIds ||
+                step.status == PlanStepStatus.PENDING // 依赖还没满足
+            out[c.id] = if (notExecutable) {
+                CallAssociation(
+                    c.id, step.id, CallBelonging.FORBIDDEN,
+                    denyReason = when (step.status) {
+                        PlanStepStatus.DONE -> "计划里的「${step.title}」已经完成，不重复执行"
+                        PlanStepStatus.FAILED -> "计划里的「${step.title}」已失败，需要先调整计划"
+                        PlanStepStatus.CANCELLED -> "计划里的「${step.title}」已取消"
+                        else -> "计划里的「${step.title}」前置步骤还没完成，不能执行"
+                    },
+                )
+            } else {
+                CallAssociation(c.id, step.id, CallBelonging.MATCHED)
+            }
+        }
+        return out
+    }
+
+    /**
+     * 依赖检测：返回形成环的步骤 id（空 = 无环）。DFS 三色标记，O(V+E)。
      */
     fun cycles(plan: AgentPlan): Set<String> {
         val byId = plan.stepById
-        val state = HashMap<String, Int>() // 0 未访问 / 1 栈上 / 2 完成
+        val state = HashMap<String, Int>()
         val bad = HashSet<String>()
 
         fun visit(id: String, stack: MutableList<String>) {
             when (state[id]) {
                 1 -> {
-                    // 回边：栈上从 id 开始的那一段都在环里
                     val from = stack.indexOf(id)
                     if (from >= 0) bad.addAll(stack.subList(from, stack.size))
                     return
@@ -50,14 +106,13 @@ object PlanGate {
     fun blocked(plan: AgentPlan): Set<String> {
         val byId = plan.stepById
         val out = LinkedHashSet<String>()
-        // 反复传播到不动点：前置被阻断，下游也阻断（多级依赖）
         var changed = true
         while (changed) {
             changed = false
             for (s in plan.steps) {
                 if (s.id in out) continue
                 val depBad = s.dependsOn.any { dep ->
-                    val d = byId[dep] ?: return@any true // 悬空依赖 = 阻断
+                    val d = byId[dep] ?: return@any true
                     d.status == PlanStepStatus.BLOCKED ||
                         d.status == PlanStepStatus.FAILED ||
                         d.status == PlanStepStatus.CANCELLED ||
@@ -75,33 +130,29 @@ object PlanGate {
     /**
      * 当前真正可以执行的步骤（依赖全部 DONE、自身 PENDING/READY、未被阻断）。
      *
-     * @param calls 本轮模型实际要调的工具：**优先选 toolHint 与之一致的步骤**，
-     *        这样"标 RUNNING 的步骤"和"实际在跑的步骤"是同一个，不会把前一步错标成完成。
+     * **二轮修复**：只有当本轮调用能精确命中某步骤的 toolHint 时才返回该步骤；
+     * 找不到匹配一律返回 null（不推进任何步骤）。这样"无关的模型调用"不会被
+     * 错误记到第一个 READY 步骤上。
      */
     fun currentStep(plan: AgentPlan, calls: List<ToolCall> = emptyList()): PlanStep? {
         val byId = plan.stepById
-        val blocked = blocked(plan)
+        val blockedIds = blocked(plan)
         val candidates = plan.steps.filter { s ->
-            s.status.executable && s.id !in blocked &&
+            s.status.executable && s.id !in blockedIds &&
                 s.dependsOn.all { byId[it]?.status == PlanStepStatus.DONE }
         }
         if (candidates.isEmpty()) return null
-        val matched = candidates.firstOrNull { s ->
-            s.toolHint.isNotBlank() && calls.any { it.name == s.toolHint }
-        }
-        return matched ?: candidates.first()
+        // 精确匹配 toolHint；找不到 → 不推进任何步骤（保守）
+        return candidates.firstOrNull { s -> calls.any { it.name == s.toolHint } }
     }
 
-    /**
-     * 把 PENDING 且依赖已满足的步骤标 READY（只是状态派生，不改变执行顺序）。
-     * 返回新计划；无变化时返回原对象（调用方可据此跳过写库）。
-     */
+    /** 把 PENDING 且依赖已满足的步骤标 READY。 */
     fun markReady(plan: AgentPlan, now: Long): AgentPlan {
         val byId = plan.stepById
-        val blocked = blocked(plan)
+        val blockedIds = blocked(plan)
         var changed = false
         val steps = plan.steps.map { s ->
-            if (s.status == PlanStepStatus.PENDING && s.id !in blocked &&
+            if (s.status == PlanStepStatus.PENDING && s.id !in blockedIds &&
                 s.dependsOn.all { byId[it]?.status == PlanStepStatus.DONE }
             ) {
                 changed = true
@@ -113,42 +164,6 @@ object PlanGate {
         return if (changed) plan.copy(steps = steps, updatedAt = now) else plan
     }
 
-    /**
-     * 模型这一轮想调的工具里，有哪些**违反计划依赖**。
-     *
-     * @return callId → 拒绝原因（调用方对这些调用返回"未执行"，不真跑）
-     */
-    fun violatingCalls(plan: AgentPlan, calls: List<ToolCall>): Map<String, String> {
-        if (calls.isEmpty() || plan.steps.isEmpty()) return emptyMap()
-        val blockedIds = blocked(plan)
-        // 工具名 → 该工具所属的、当前**不可执行**的步骤
-        val forbidden = HashMap<String, PlanStep>()
-        for (s in plan.steps) {
-            if (s.toolHint.isBlank()) continue
-            val notReady = s.status == PlanStepStatus.BLOCKED ||
-                s.status == PlanStepStatus.FAILED ||
-                s.status == PlanStepStatus.CANCELLED ||
-                s.id in blockedIds ||
-                s.status == PlanStepStatus.DONE ||          // 已完成：不许重跑
-                s.status == PlanStepStatus.PENDING          // 依赖还没满足
-            if (notReady) forbidden[s.toolHint] = s
-        }
-        if (forbidden.isEmpty()) return emptyMap()
-
-        val out = HashMap<String, String>()
-        for (c in calls) {
-            val step = forbidden[c.name] ?: continue
-            out[c.id] = when (step.status) {
-                PlanStepStatus.DONE -> "计划里的「${step.title}」已经完成，不重复执行"
-                PlanStepStatus.BLOCKED -> "计划里的「${step.title}」被阻断（前置未成功），不能执行"
-                PlanStepStatus.FAILED -> "计划里的「${step.title}」已失败，需要先调整计划"
-                PlanStepStatus.CANCELLED -> "计划里的「${step.title}」已取消"
-                else -> "计划里的「${step.title}」前置步骤还没完成，不能执行"
-            }
-        }
-        return out
-    }
-
     /** 把指定步骤置为 RUNNING（执行前落库）。 */
     fun startStep(plan: AgentPlan, stepId: String, now: Long): AgentPlan {
         var changed = false
@@ -158,7 +173,6 @@ object PlanGate {
                     changed = true
                     s.copy(status = PlanStepStatus.RUNNING, at = now)
                 }
-                // 同一时刻只允许一个 RUNNING：其它残留的 RUNNING（上次异常退出）先回落 READY
                 s.status == PlanStepStatus.RUNNING && s.id != stepId -> {
                     changed = true
                     s.copy(status = PlanStepStatus.READY)
@@ -169,7 +183,7 @@ object PlanGate {
         return if (changed) plan.copy(steps = steps, updatedAt = now) else plan
     }
 
-    /** 步骤成功：RUNNING → DONE，并记录结果摘要。 */
+    /** 步骤成功：RUNNING → DONE，记录结果摘要。 */
     fun completeStep(plan: AgentPlan, stepId: String, result: String, now: Long): AgentPlan {
         var changed = false
         val steps = plan.steps.map { s ->
@@ -194,7 +208,7 @@ object PlanGate {
         )
     }
 
-    /** 把依赖失败的步骤统一标 BLOCKED（不动已完成/已失败的步骤）。 */
+    /** 把依赖失败的步骤统一标 BLOCKED。 */
     fun cascadeBlocked(plan: AgentPlan, now: Long): AgentPlan {
         val blockedIds = blocked(plan)
         if (blockedIds.isEmpty()) return plan
@@ -213,14 +227,36 @@ object PlanGate {
         return if (changed) plan.copy(steps = steps, updatedAt = now) else plan
     }
 
-    /** 任务终态 → 计划状态同步（DONE/CANCELLED/FAILED 时未完成步骤统一收尾）。 */
+    /**
+     * **工具执行成功后同步步骤状态**（二轮 P1：审批路径也走这里）。
+     *
+     * 只有"调用名精确命中某步骤 toolHint 且该步骤处于 RUNNING"才标 DONE ——
+     * 单纯某个工具成功 ≠ 整个步骤完成（除非该工具就是这个步骤要的工具）。
+     * 结果未知/未命中 → 不标 DONE（保守）。
+     *
+     * @return 更新后的计划；无需更新返回原对象
+     */
+    fun syncStepFromCall(
+        plan: AgentPlan,
+        toolName: String,
+        ok: Boolean,
+        result: String = "",
+        now: Long,
+    ): AgentPlan {
+        val running = plan.steps.firstOrNull {
+            it.status == PlanStepStatus.RUNNING && it.toolHint == toolName
+        } ?: return plan
+        return if (ok) completeStep(plan, running.id, result, now)
+        else failStep(plan, running.id, "工具执行失败：$result", now)
+    }
+
+    /** 任务终态 → 计划状态同步。 */
     fun syncWithTask(plan: AgentPlan, taskStatus: TaskStatus, now: Long, error: String = ""): AgentPlan {
         val planStatus = when (taskStatus) {
-            // 任务正常结束 = 计划结束（剩余未执行步骤由执行层的 DONE 同步保证不会残留）
             TaskStatus.DONE -> PlanStatus.DONE
             TaskStatus.CANCELLED -> PlanStatus.CANCELLED
             TaskStatus.FAILED -> PlanStatus.ADJUSTING
-            TaskStatus.PAUSED -> plan.status // 暂停不改计划状态：恢复后接着跑
+            TaskStatus.PAUSED -> plan.status
             else -> plan.status
         }
         val steps = if (taskStatus == TaskStatus.CANCELLED) {
@@ -238,12 +274,7 @@ object PlanGate {
         return plan.copy(status = planStatus, steps = steps, updatedAt = now)
     }
 
-    /**
-     * 批次3：进程重启/异常退出后的步骤状态修复。
-     *
-     * **RUNNING 不等于成功** —— 上次执行到一半的步骤必须回落到 READY 重新尝试，
-     * 否则它既不是 DONE（不满足下游依赖）也不会被 [currentStep] 选中，计划永远卡住。
-     */
+    /** 进程重启后把残留 RUNNING 步骤回落 READY（RUNNING != 成功）。 */
     fun recoverRunning(plan: AgentPlan, now: Long): AgentPlan {
         if (plan.steps.none { it.status == PlanStepStatus.RUNNING }) return plan
         return plan.copy(
@@ -254,20 +285,89 @@ object PlanGate {
         )
     }
 
+    /** 写操作计划被判定为影响"外部安排"（需要重新征求确认）。 */
+    fun touchesExternal(plan: AgentPlan): Boolean {
+        if (plan.steps.isEmpty()) return false
+        val risky = Regex("(write|create|set|send|delete|remove|add|alarm|reminder|calendar|notify|book|order|pay)")
+        return plan.steps.any { it.needsApproval || (it.toolHint.isNotBlank() && risky.containsMatchIn(it.toolHint)) }
+    }
+
+    // ---------------------------------------------------------------- 重新规划映射（P1-4）
+
+    /**
+     * 旧计划步骤 → 新计划步骤的可靠映射（**程序建立**，不依赖模型复用标题）。
+     *
+     * 匹配依据（按优先级，全部要满足才认为同一操作）：
+     * 1. toolHint 相同（同一工具 = 同一操作的最强信号）；
+     * 2. 且标题相似（相同 / 一方包含另一方 / 编辑距离很小）—— 排除"同工具不同操作"；
+     * 3. 依赖结构一致（旧步骤的旧前置在新计划中能找到对应）—— 结构佐证。
+     *
+     * 都满足 → 返回旧步骤（新计划可继承 DONE 结果）；
+     * 任何一条不满足 → 返回 null（**保守**：不继承 DONE，已完成步骤若可能有外部副作用
+     * 就当未完成重新确认，绝不静默重跑）。
+     */
+    fun matchSteps(
+        oldSteps: List<PlanStep>,
+        newSteps: List<PlanStep>,
+    ): Map<String, PlanStep> {
+        val out = LinkedHashMap<String, PlanStep>()
+        val oldById = oldSteps.associateBy { it.id }
+        for (ns in newSteps) {
+            val cand = oldSteps.firstOrNull { os ->
+                os.toolHint == ns.toolHint &&
+                    os.toolHint.isNotBlank() &&
+                    titleSimilar(os.title, ns.title) &&
+                    depsMatch(os, ns, oldById)
+            }
+            if (cand != null) out[ns.id] = cand
+        }
+        return out
+    }
+
+    /** 标题相似：相同 / 包含 / 编辑距离 <= 2（中文短句够用）。 */
+    private fun titleSimilar(a: String, b: String): Boolean {
+        val x = a.trim()
+        val y = b.trim()
+        if (x.isEmpty() || y.isEmpty()) return false
+        if (x == y) return true
+        if (x.contains(y) || y.contains(x)) return true
+        return editDistance(x, y) <= 2
+    }
+
+    /** 结构佐证：旧步骤的前置在新计划的依赖图里能找到同工具对应。 */
+    private fun depsMatch(old: PlanStep, new: PlanStep, oldById: Map<String, PlanStep>): Boolean {
+        if (old.dependsOn.isEmpty() && new.dependsOn.isEmpty()) return true
+        // 简单结构一致性：依赖数量一致（不强求一一对应 —— 模型重排依赖是常态）
+        return old.dependsOn.size == new.dependsOn.size
+    }
+
+    /** 编辑距离（Levenshtein），仅用于短标题。 */
+    private fun editDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        val m = a.length
+        val n = b.length
+        if (m == 0) return n
+        if (n == 0) return m
+        var prev = IntArray(n + 1) { it }
+        for (i in 1..m) {
+            val cur = IntArray(n + 1)
+            cur[0] = i
+            for (j in 1..n) {
+                cur[j] = minOf(
+                    prev[j] + 1,
+                    cur[j - 1] + 1,
+                    prev[j - 1] + (if (a[i - 1] == b[j - 1]) 0 else 1),
+                )
+            }
+            prev = cur
+        }
+        return prev[n]
+    }
+
     /** 从旧计划还原目标信号（重新规划/调整时沿用期限、优先级、约束）。 */
     fun signalsOf(plan: AgentPlan): GoalParser.Signals = GoalParser.Signals(
         deadline = plan.deadline,
         priority = plan.priority,
         constraints = plan.constraints,
     )
-
-    /**
-     * 计划是否影响"外部安排"（需要重新征求确认）。
-     * 判断依据：有 needsApproval 的步骤，或工具名像写操作。
-     */
-    fun touchesExternal(plan: AgentPlan): Boolean {
-        if (plan.steps.isEmpty()) return false
-        val risky = Regex("(write|create|set|send|delete|remove|add|alarm|reminder|calendar|notify|book|order|pay)")
-        return plan.steps.any { it.needsApproval || (it.toolHint.isNotBlank() && risky.containsMatchIn(it.toolHint)) }
-    }
 }

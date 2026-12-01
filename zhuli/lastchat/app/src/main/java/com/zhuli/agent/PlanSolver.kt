@@ -1,40 +1,40 @@
 package com.zhuli.agent
 
 import com.zhuli.core.ZhuliLog as Log
+import kotlin.coroutines.cancellation.CancellationException
 import java.util.TimeZone
 
 /**
- * 批次3：把目标变成**结构化、可执行、可校验**的计划。
+ * 批次3 二轮：把目标变成**结构化、可执行、可校验**的计划。
  *
  * 两阶段：
  * 1. [GoalParser] 启发式提取期限/优先级/约束/缺失信息（离线可用）；
- * 2. 模型生成步骤 JSON（带记忆上下文），本类做**合理性检查**后返回。
+ * 2. 模型生成步骤 JSON，做**合理性检查**后返回。
  *
- * 为什么校验必须存在：模型生成的计划经常有循环依赖、调不存在的工具、
- * 把需要确认的外部操作当成自动执行 —— "AI 生成了计划"不等于"计划合理"。
+ * 二轮修复：
+ * - **CancellationException 必须冒泡**（协程取消 ≠ 模型失败，取消后绝不能继续建计划）；
+ * - **重新规划时步骤身份由程序建立**（[PlanGate.matchSteps]）：不依赖模型复用标题，
+ *   已完成步骤的 DONE 结果/执行记录只在可靠匹配时继承，匹配不上保守不继承。
  */
 class PlanSolver(
     private val router: ModelRouter,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
-    /** 步骤数上限：再多模型就开始编了。 */
     private val maxSteps = 8
 
-    /** 疑似高风险工具名关键词（写/建/发/删/提醒/日历类）—— 生成方案后必须展示确认。 */
     private val riskyHint = Regex("(write|create|set|send|delete|remove|add|alarm|reminder|calendar|notify|book|order|pay)")
 
     data class Input(
         val goal: String,
         val signals: GoalParser.Signals = GoalParser.Signals(),
         val memoryContext: String = "",
-        /** 已有步骤（重新规划时保留 DONE 的） */
+        /** 重新规划时传入旧步骤（程序据此建立身份映射）。 */
+        val oldSteps: List<PlanStep> = emptyList(),
+        /** 重新规划时已完成步骤 id（DONE）。由 [matchSteps] 推导，调用方也可直接传。 */
         val doneStepIds: Set<String> = emptySet(),
     )
 
-    /**
-     * 生成计划。返回 null = 模型不可用/输出无法解析/校验不过 ——
-     * 调用方降级为"直接执行"（简单请求不该因为规划失败而瘫痪）。
-     */
+    /** 生成计划。null = 模型不可用/输出无法解析/校验不过 → 调用方降级为"直接执行"。 */
     suspend fun solve(input: Input, toolNames: Set<String>): AgentPlan? {
         val prompt = buildString {
             appendLine("你是任务规划器。把用户目标拆成**可执行**的子任务，输出 JSON。")
@@ -66,6 +66,9 @@ class PlanSolver(
                     tag = "planner",
                 ),
             )
+        } catch (e: CancellationException) {
+            // 二轮 P1：协程取消必须冒泡 —— 用户取消后绝不能继续建计划或启动工具。
+            throw e
         } catch (t: Throwable) {
             Log.w(TAG, "规划模型调用失败，降级直接执行", t)
             return null
@@ -78,17 +81,13 @@ class PlanSolver(
     // ---------------------------------------------------------------- 解析
 
     private fun parsePlan(text: String): AgentPlan? {
-        // 模型爱在 JSON 前后加废话：截取第一个 { 到最后一个 }
         val start = text.indexOf('{')
         val end = text.lastIndexOf('}')
         if (start < 0 || end <= start) return null
         return runCatching {
             PlanJson.json.decodeFromString<AgentPlan>(text.substring(start, end + 1))
         }.getOrNull()?.let { p ->
-            p.copy(
-                goal = p.goal.ifBlank { "" },
-                steps = p.steps.take(maxSteps),
-            )
+            p.copy(steps = p.steps.take(maxSteps))
         }
     }
 
@@ -100,7 +99,9 @@ class PlanSolver(
      * 2. dependsOn 引用存在、只指向前面的步骤（无循环、无悬空）；
      * 3. toolHint 为空或存在于注册表（未知工具保守转 needsApproval）；
      * 4. 高风险工具 → needsApproval 强制 true；
-     * 5. 重新规划时保留已 DONE 步骤（不重复执行）。
+     * 5. **重新规划**：旧步骤 → 新步骤由 [PlanGate.matchSteps] 建立映射，
+     *    可靠匹配的旧 DONE 步骤继承 DONE；匹配不上保守置 PENDING（不继承 DONE，
+     *    已产生外部副作用的操作绝不能当普通未完成步骤重跑）。
      */
     private fun validate(
         plan: AgentPlan,
@@ -120,7 +121,6 @@ class PlanSolver(
             byTitle[title] = step.copy(
                 id = title,
                 title = title,
-                // 未知工具：保守要求确认（宁可多问一次，不可静默调用不存在的能力）
                 needsApproval = step.needsApproval || (!known && tool.isNotBlank()) || risky,
                 toolHint = tool,
             )
@@ -128,6 +128,15 @@ class PlanSolver(
 
         // 依赖：只允许指向前面的步骤（拓扑序天然无环）
         val out = ArrayList<PlanStep>(byTitle.size)
+        // 二轮 P1-4：程序建立旧→新步骤映射（toolHint+标题相似+依赖结构），
+        // 只有可靠匹配且旧步骤已完成才继承 DONE
+        // 程序映射（重新规划）优先；adjustPlan 这类无旧步骤但有已完成 id 的场景用 doneStepIds
+        val mappedDone = if (input.oldSteps.isEmpty()) emptySet()
+        else PlanGate.matchSteps(
+            input.oldSteps,
+            byTitle.values.toList(),
+        ).filterValues { it.status == PlanStepStatus.DONE }.keys
+        val oldDoneIds = mappedDone + input.doneStepIds
         byTitle.values.forEachIndexed { i, step ->
             val deps = ArrayList<String>()
             for (d in step.dependsOn) {
@@ -136,9 +145,9 @@ class PlanSolver(
                 if (byTitle.keys.indexOf(d) >= i) return null         // 后向引用 = 潜在环
                 deps.add(d)
             }
-            // 重新规划：已完成步骤保留状态，其余置 PENDING
             val status = when {
-                step.title in input.doneStepIds -> PlanStepStatus.DONE
+                // 重新规划：程序映射命中且旧步骤已完成 → 继承 DONE（结果/记录保留）
+                step.id in oldDoneIds -> PlanStepStatus.DONE
                 else -> PlanStepStatus.PENDING
             }
             out.add(step.copy(dependsOn = deps, status = status))
@@ -167,6 +176,3 @@ class PlanSolver(
         private const val TAG = "zhuli.plan"
     }
 }
-
-/** 解析失败时的兜底标记（调用方据此降级为直接执行）。 */
-val PlanSolver.Companion.NO_PLAN: AgentPlan? get() = null

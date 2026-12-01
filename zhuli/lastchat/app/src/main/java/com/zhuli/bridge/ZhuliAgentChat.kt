@@ -322,17 +322,30 @@ object ZhuliAgentChat {
     suspend fun tryHandle(context: Context, text: String, sessionId: String = ""): Reply? {
         ZhuliAgentRuntime.init(context)
 
-        // 批次3 修复（P1）：本会话若有 WAITING_INFO 的计划，这条消息先当作「补充信息」。
+        // 批次3 二轮（P2）：本会话若有 WAITING_INFO 的计划，这条消息**可能**是补充信息。
         // 必须在 needsAgent 之前判断 —— 用户回答常常就是"三天""在朝阳"这种短句，
-        // 过不了 needsAgent 的关键词门，会把计划永远卡在待补充状态。
+        // 过不了 needsAgent 的关键词门。但**不能把无关新话题当答案**：
+        // - 明确的放弃/取消 → 走拒绝路径（计划终止）；
+        // - 明显是新任务（"帮我…"开头、带强动作词）→ 不当答案，交给正常流程另开任务；
+        // - 其余短消息当作对开放问题的回答。
         if (sessionId.isNotBlank()) {
             val waiting = findPlanTask(sessionId, PlanStatus.WAITING_INFO)
             if (waiting != null) {
-                val updated = runCatching { ZhuliAgentRuntime.answerQuestions(waiting.id, text) }
-                    .onFailure { Log.w("zhuli.chat", "answerQuestions failed", it) }
-                    .getOrNull()
-                if (updated != null) {
-                    return presentPlan(updated, waiting, sessionId)
+                val abandon = ABANDON_WORDS.any { text.contains(it) }
+                if (abandon) {
+                    runCatching { ZhuliAgentRuntime.rejectPlan(waiting.id, "用户放弃了补充信息") }
+                        .onFailure { Log.w("zhuli.chat", "rejectPlan failed", it) }
+                    return Reply("好，这个计划先不做了；想重新安排随时说。", waiting.id)
+                }
+                if (looksLikeNewTask(text)) {
+                    // 新任务：不吞掉，交给下面的正常流程
+                } else {
+                    val updated = runCatching { ZhuliAgentRuntime.answerQuestions(waiting.id, text) }
+                        .onFailure { Log.w("zhuli.chat", "answerQuestions failed", it) }
+                        .getOrNull()
+                    if (updated != null) {
+                        return presentPlan(updated, waiting, sessionId)
+                    }
                 }
             }
         }
@@ -372,6 +385,23 @@ object ZhuliAgentChat {
                 presentPlan(outcome.plan, outcome.task, sessionId)
             is com.zhuli.agent.AgentLoop.StartOutcome.Ran -> toReply(outcome.outcome)
         }
+    }
+
+    /** 明确的放弃表达（走计划拒绝路径，不当作补充信息）。 */
+    private val ABANDON_WORDS = listOf("算了", "先不问了", "不弄了", "放弃", "别管了", "先放一放")
+
+    /**
+     * 二轮 P2：这条消息看起来是**新任务**而不是对开放问题的回答吗？
+     * 保守判定：强动作开头 + 长度够长 —— 避免把"帮我订个闹钟"当成"去哪？"的答案。
+     */
+    internal fun looksLikeNewTask(text: String): Boolean {
+        val t = text.trim()
+        if (t.length < 8) return false
+        val starters = listOf("帮我", "请帮我", "帮我把", "我要", "我想", "给我")
+        if (starters.any { t.startsWith(it) }) return true
+        // 带强动作词且明显是请求句
+        if (ACTION_WORDS.any { t.contains(it) } && t.length >= 12) return true
+        return false
     }
 
     /**
