@@ -96,6 +96,16 @@ object LinkExtractor {
         }
     }
 
+    /**
+     * 供分享接入层判断「这段分享里第一条链接是不是带凭证/订单号」。
+     * 只读判定，不做任何抓取 —— 调用方据此提前决定是否提示用户。
+     */
+    fun isSensitive(rawText: String): Boolean {
+        val m = URL_RE.matcher(rawText)
+        if (!m.find()) return false
+        return looksSensitive(stripTrailing(m.group()))
+    }
+
     private fun looksSensitive(url: String): Boolean {
         val q = url.substringAfter('?', url)
         if (q == url) return false

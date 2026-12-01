@@ -1131,6 +1131,21 @@ open class InboxDatabase(context: Context) :
             null
         ).use { c -> buildList { while (c.moveToNext()) add(readRow(c)) } }
 
+    /**
+     * 分享去重（批次5）：[since] 之后是否有**同一条文字**的分享/链接记录，有就返回它的 id。
+     *
+     * 只看 share / link 两个来源：通知通道的同文记录不该把用户主动分享的内容挡掉
+     * （同一条公众号推文，通知里收到过，用户再手动分享是另一件事）。
+     */
+    fun findRecentShareId(text: String, since: Long): Long? {
+        if (text.isBlank()) return null
+        readableDatabase.rawQuery(
+            "SELECT $COL_ID FROM $TABLE WHERE $COL_TEXT = ? AND $COL_RECEIVED >= ? " +
+                "AND $COL_SOURCE IN (?, ?) ORDER BY $COL_ID DESC LIMIT 1",
+            arrayOf(text, since.toString(), InboxRecord.SOURCE_SHARE, InboxRecord.SOURCE_LINK)
+        ).use { c -> return if (c.moveToFirst()) c.getLong(0) else null }
+    }
+
     /** 提取完成：写回四列并清 pending。 */
     fun applyExtract(id: Long, f: ExtractFields) {
         writableDatabase.update(

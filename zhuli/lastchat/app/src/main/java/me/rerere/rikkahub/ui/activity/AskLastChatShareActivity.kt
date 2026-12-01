@@ -48,6 +48,15 @@ class AskLastChatShareActivity : ComponentActivity() {
                 return@launch
             }
 
+            // 批次5：分享进来的文字/链接同时进本地收件箱（→ 提取流水线 → 记忆 → search_memory 可查）。
+            // 异步、失败不影响分享对话本身；采集总开关关闭时它自己会跳过。
+            com.zhuli.core.ShareIntake.ingestAsync(
+                ctx = applicationContext,
+                rawText = payload.text,
+                subject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty(),
+                pkg = intent.`package`.orEmpty(),
+            )
+
             viewModel.updateInput(
                 QuickAskInputData(
                     text = payload.text,
