@@ -45,25 +45,35 @@ object PlanGate {
     fun callMapping(plan: AgentPlan, calls: List<ToolCall>): Map<String, CallAssociation> {
         if (calls.isEmpty() || plan.steps.isEmpty()) return emptyMap()
         val blockedIds = blocked(plan)
-        val byId = plan.stepById
         val out = LinkedHashMap<String, CallAssociation>()
         for (c in calls) {
-            val step = plan.steps.firstOrNull { it.toolHint == c.name } ?: run {
+            val candidates = plan.steps.filter { it.toolHint == c.name }
+            if (candidates.isEmpty()) {
                 out[c.id] = CallAssociation(c.id, null, CallBelonging.UNPLANNED)
                 continue
             }
+            // 三轮 P1：同一工具对应多个步骤时**消歧** ——
+            // 只考虑"可执行且依赖满足"的候选；顺序执行语义下取计划顺序第一个
+            // （确定性：不因调用顺序随机选步骤）。没有可执行候选时保守取第一个并 FORBIDDEN。
+            val executable = candidates.filter { s ->
+                s.status.executable && s.id !in blockedIds && depsSatisfied(plan, s)
+            }
+            val step = executable.firstOrNull() ?: candidates.first()
             val notExecutable = step.status == PlanStepStatus.DONE ||
                 step.status == PlanStepStatus.FAILED ||
                 step.status == PlanStepStatus.CANCELLED ||
                 step.id in blockedIds ||
-                step.status == PlanStepStatus.PENDING // 依赖还没满足
+                !depsSatisfied(plan, step) // 依赖没满足（READY/PENDING 一律不算）
             out[c.id] = if (notExecutable) {
                 CallAssociation(
                     c.id, step.id, CallBelonging.FORBIDDEN,
-                    denyReason = when (step.status) {
-                        PlanStepStatus.DONE -> "计划里的「${step.title}」已经完成，不重复执行"
-                        PlanStepStatus.FAILED -> "计划里的「${step.title}」已失败，需要先调整计划"
-                        PlanStepStatus.CANCELLED -> "计划里的「${step.title}」已取消"
+                    denyReason = when {
+                        step.status == PlanStepStatus.DONE ->
+                            "计划里的「${step.title}」已经完成，不重复执行"
+                        step.status == PlanStepStatus.FAILED ->
+                            "计划里的「${step.title}」已失败，需要先调整计划"
+                        step.status == PlanStepStatus.CANCELLED ->
+                            "计划里的「${step.title}」已取消"
                         else -> "计划里的「${step.title}」前置步骤还没完成，不能执行"
                     },
                 )
@@ -128,6 +138,20 @@ object PlanGate {
     }
 
     /**
+     * 三轮 P1：**依赖核验** —— 只有全部 DONE 才算满足。
+     * PENDING/READY/RUNNING/BLOCKED/FAILED/CANCELLED 一律不算；
+     * 依赖 id 不存在 → false（保守阻断）。即使步骤状态是 READY，执行前也必须过这一关。
+     */
+    fun depsSatisfied(plan: AgentPlan, step: PlanStep): Boolean {
+        val byId = plan.stepById
+        return step.dependsOn.all { dep -> byId[dep]?.status == PlanStepStatus.DONE }
+    }
+
+    /** 当前 RUNNING 且 toolHint 命中该工具名的步骤（执行前定位）。 */
+    fun runningStepForTool(plan: AgentPlan, toolName: String): PlanStep? =
+        plan.steps.firstOrNull { it.status == PlanStepStatus.RUNNING && it.toolHint == toolName }
+
+    /**
      * 当前真正可以执行的步骤（依赖全部 DONE、自身 PENDING/READY、未被阻断）。
      *
      * **二轮修复**：只有当本轮调用能精确命中某步骤的 toolHint 时才返回该步骤；
@@ -135,11 +159,9 @@ object PlanGate {
      * 错误记到第一个 READY 步骤上。
      */
     fun currentStep(plan: AgentPlan, calls: List<ToolCall> = emptyList()): PlanStep? {
-        val byId = plan.stepById
         val blockedIds = blocked(plan)
         val candidates = plan.steps.filter { s ->
-            s.status.executable && s.id !in blockedIds &&
-                s.dependsOn.all { byId[it]?.status == PlanStepStatus.DONE }
+            s.status.executable && s.id !in blockedIds && depsSatisfied(plan, s)
         }
         if (candidates.isEmpty()) return null
         // 精确匹配 toolHint；找不到 → 不推进任何步骤（保守）
@@ -228,26 +250,29 @@ object PlanGate {
     }
 
     /**
-     * **工具执行成功后同步步骤状态**（二轮 P1：审批路径也走这里）。
+     * 三轮 P1：**用本次调用的真实结果**同步步骤状态（不用 `steps.lastOrNull()` ——
+     * 那会把上一条工具的结果误当成本次的）。
      *
-     * 只有"调用名精确命中某步骤 toolHint 且该步骤处于 RUNNING"才标 DONE ——
+     * 只有"调用名精确命中某步骤 toolHint 且该步骤处于 RUNNING"才同步 ——
      * 单纯某个工具成功 ≠ 整个步骤完成（除非该工具就是这个步骤要的工具）。
-     * 结果未知/未命中 → 不标 DONE（保守）。
+     * 结果未知（ok 无法确定）→ 不标 DONE，走 failStep 保守处理。
      *
      * @return 更新后的计划；无需更新返回原对象
      */
-    fun syncStepFromCall(
+    fun syncStepFromResult(
         plan: AgentPlan,
-        toolName: String,
-        ok: Boolean,
-        result: String = "",
+        call: ToolCall,
+        result: ToolResult,
         now: Long,
     ): AgentPlan {
         val running = plan.steps.firstOrNull {
-            it.status == PlanStepStatus.RUNNING && it.toolHint == toolName
+            it.status == PlanStepStatus.RUNNING && it.toolHint == call.name
         } ?: return plan
-        return if (ok) completeStep(plan, running.id, result, now)
-        else failStep(plan, running.id, "工具执行失败：$result", now)
+        return if (result.ok) {
+            completeStep(plan, running.id, result.text, now)
+        } else {
+            failStep(plan, running.id, result.error.ifBlank { result.text }, now)
+        }
     }
 
     /** 任务终态 → 计划状态同步。 */
@@ -312,12 +337,13 @@ object PlanGate {
     ): Map<String, PlanStep> {
         val out = LinkedHashMap<String, PlanStep>()
         val oldById = oldSteps.associateBy { it.id }
+        val newById = newSteps.associateBy { it.id }
         for (ns in newSteps) {
             val cand = oldSteps.firstOrNull { os ->
                 os.toolHint == ns.toolHint &&
                     os.toolHint.isNotBlank() &&
                     titleSimilar(os.title, ns.title) &&
-                    depsMatch(os, ns, oldById)
+                    depsMatch(os, ns, oldById, newById)
             }
             if (cand != null) out[ns.id] = cand
         }
@@ -334,11 +360,24 @@ object PlanGate {
         return editDistance(x, y) <= 2
     }
 
-    /** 结构佐证：旧步骤的前置在新计划的依赖图里能找到同工具对应。 */
-    private fun depsMatch(old: PlanStep, new: PlanStep, oldById: Map<String, PlanStep>): Boolean {
+    /**
+     * 三轮 P1：**核对旧依赖与新依赖确实对应同一组操作**（不是只比数量）。
+     * 每个旧依赖（按 toolHint 识别操作）在新计划的依赖集合里都必须有同工具对应 ——
+     * 依赖变了（比如旧依赖是"查天气"、新依赖换成"查路况"）就不算同一操作。
+     */
+    private fun depsMatch(
+        old: PlanStep,
+        new: PlanStep,
+        oldById: Map<String, PlanStep>,
+        newById: Map<String, PlanStep>,
+    ): Boolean {
         if (old.dependsOn.isEmpty() && new.dependsOn.isEmpty()) return true
-        // 简单结构一致性：依赖数量一致（不强求一一对应 —— 模型重排依赖是常态）
-        return old.dependsOn.size == new.dependsOn.size
+        if (old.dependsOn.isEmpty() || new.dependsOn.isEmpty()) return false
+        if (old.dependsOn.size != new.dependsOn.size) return false
+        return old.dependsOn.all { od ->
+            val oldTool = oldById[od]?.toolHint
+            new.dependsOn.any { nd -> newById[nd]?.toolHint == oldTool }
+        }
     }
 
     /** 编辑距离（Levenshtein），仅用于短标题。 */

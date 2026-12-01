@@ -128,15 +128,16 @@ class PlanSolver(
 
         // 依赖：只允许指向前面的步骤（拓扑序天然无环）
         val out = ArrayList<PlanStep>(byTitle.size)
-        // 二轮 P1-4：程序建立旧→新步骤映射（toolHint+标题相似+依赖结构），
-        // 只有可靠匹配且旧步骤已完成才继承 DONE
-        // 程序映射（重新规划）优先；adjustPlan 这类无旧步骤但有已完成 id 的场景用 doneStepIds
+        // 三轮 P1：**只有**程序建立的可靠映射（toolHint 相同 + 标题相似 + 依赖对应
+        // 同一组操作）才能继承 DONE。**不再接受 doneStepIds 直传** —— 那会绕过映射条件，
+        // 让"标题相同但工具不同/依赖变了"的旧步骤错误继承 DONE。
+        // doneStepIds 字段保留在 Input 里仅为兼容旧调用方，validate 一律忽略。
         val mappedDone = if (input.oldSteps.isEmpty()) emptySet()
         else PlanGate.matchSteps(
             input.oldSteps,
             byTitle.values.toList(),
         ).filterValues { it.status == PlanStepStatus.DONE }.keys
-        val oldDoneIds = mappedDone + input.doneStepIds
+        val oldDoneIds = mappedDone
         byTitle.values.forEachIndexed { i, step ->
             val deps = ArrayList<String>()
             for (d in step.dependsOn) {

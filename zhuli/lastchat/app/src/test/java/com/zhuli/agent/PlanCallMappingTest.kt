@@ -84,32 +84,32 @@ class PlanCallMappingTest {
         assertEquals("订票", PlanGate.currentStep(p, listOf(call("c1", "book_flight")))?.id)
     }
 
-    @Test fun `syncStepFromCall 工具成功且命中 RUNNING 步骤才标 DONE`() {
+    @Test fun `syncStepFromResult 工具成功且命中 RUNNING 步骤才标 DONE`() {
         val p = plan(step("查天气", tool = "list_weather", status = PlanStepStatus.RUNNING))
-        val done = PlanGate.syncStepFromCall(p, "list_weather", ok = true, result = "晴", now = 1_000L)
+        val done = PlanGate.syncStepFromResult(p, call("c1", "list_weather"), ToolResult.ok("晴"), 1_000L)
         assertEquals(PlanStepStatus.DONE, done.steps[0].status)
         assertEquals("晴", done.steps[0].result)
     }
 
-    @Test fun `syncStepFromCall 结果未知不标 DONE`() {
+    @Test fun `syncStepFromResult 结果未知标 FAILED 不标 DONE`() {
         val p = plan(step("查天气", tool = "list_weather", status = PlanStepStatus.RUNNING))
-        val same = PlanGate.syncStepFromCall(p, "list_weather", ok = false, result = "结果未知", now = 1_000L)
+        val same = PlanGate.syncStepFromResult(p, call("c1", "list_weather"), ToolResult.fail("结果未知"), 1_000L)
         // ok=false → FAILED（不是 DONE）
         assertEquals(PlanStepStatus.FAILED, same.steps[0].status)
     }
 
-    @Test fun `syncStepFromCall 工具名不匹配任何 RUNNING 步骤时不动状态`() {
+    @Test fun `syncStepFromResult 工具名不匹配任何 RUNNING 步骤时不动状态`() {
         val p = plan(step("查天气", tool = "list_weather", status = PlanStepStatus.RUNNING))
-        val same = PlanGate.syncStepFromCall(p, "list_courier", ok = true, now = 1_000L)
+        val same = PlanGate.syncStepFromResult(p, call("c1", "list_courier"), ToolResult.ok("x"), 1_000L)
         assertEquals(PlanStepStatus.RUNNING, same.steps[0].status)
     }
 
-    @Test fun `syncStepFromCall 失败标 FAILED 并级联阻断下游`() {
+    @Test fun `syncStepFromResult 失败标 FAILED 并级联阻断下游`() {
         val p = plan(
             step("查天气", tool = "list_weather", status = PlanStepStatus.RUNNING),
             step("订票", deps = listOf("查天气"), tool = "book_flight"),
         )
-        val failed = PlanGate.syncStepFromCall(p, "list_weather", ok = false, result = "网络错误", now = 1_000L)
+        val failed = PlanGate.syncStepFromResult(p, call("c1", "list_weather"), ToolResult.fail("网络错误"), 1_000L)
         assertEquals(PlanStepStatus.FAILED, failed.steps[0].status)
         assertEquals("下游应阻断", PlanStepStatus.BLOCKED, failed.steps[1].status)
     }
@@ -136,10 +136,73 @@ class PlanCallMappingTest {
         assertTrue("工具不同绝不能继承 DONE", PlanGate.matchSteps(oldSteps, newSteps).isEmpty())
     }
 
+    @Test fun `依赖变化（换成不同操作）不继承 DONE`() {
+        val oldSteps = listOf(
+            step("查天气", tool = "list_weather", status = PlanStepStatus.DONE),
+            step("订票", deps = listOf("查天气"), tool = "book_flight", status = PlanStepStatus.DONE),
+        )
+        // 新计划里"订票"的前置从 list_weather 换成 list_courier —— 依赖操作变了
+        val newSteps = listOf(
+            PlanStep(id = "订票", title = "订票", toolHint = "book_flight",
+                dependsOn = listOf("查路况"), status = PlanStepStatus.PENDING),
+            PlanStep(id = "查路况", title = "查路况", toolHint = "list_traffic"),
+        )
+        val matched = PlanGate.matchSteps(oldSteps, newSteps)
+        assertTrue("依赖操作变了绝不能继承 DONE", matched.isEmpty())
+    }
+
     @Test fun `标题完全不同不继承 DONE`() {
         val oldSteps = listOf(step("订票", tool = "book_flight", status = PlanStepStatus.DONE))
         val newSteps = listOf(PlanStep(id = "x", title = "买手机", toolHint = "book_flight"))
         assertTrue(PlanGate.matchSteps(oldSteps, newSteps).isEmpty())
+    }
+
+    // ---------------------------------------------------------------- 三轮新增
+
+    @Test fun `同一工具对应两个步骤时关联到可执行的那个`() {
+        val p = plan(
+            // 第一个同名步骤：依赖未完成（不可执行）
+            step("查一次", deps = listOf("前置"), tool = "list_weather", status = PlanStepStatus.READY),
+            // 第二个同名步骤：依赖已完成（可执行）
+            step("再查一次", deps = listOf("前置"), tool = "list_weather", status = PlanStepStatus.READY),
+            step("前置", tool = "list_courier", status = PlanStepStatus.DONE),
+        )
+        // 让"再查一次"的依赖满足：前置 DONE
+        val p2 = p.copy(steps = p.steps.map { st ->
+            if (st.id == "查一次") st.copy(status = PlanStepStatus.BLOCKED) else st
+        })
+        val m = PlanGate.callMapping(p2, listOf(call("c1", "list_weather")))
+        assertEquals("应关联到可执行的同名步骤", "再查一次", m.getValue("c1").stepId)
+    }
+
+    @Test fun `READY 状态但依赖未完成仍被 FORBIDDEN（依赖核验）`() {
+        val p = plan(
+            step("前置", tool = "list_courier", status = PlanStepStatus.READY),
+            step("订票", deps = listOf("前置"), tool = "book_flight", status = PlanStepStatus.READY),
+        )
+        // 依赖是 READY（不是 DONE）→ 订票必须被阻断
+        val m = PlanGate.callMapping(p, listOf(call("c1", "book_flight")))
+        assertEquals(PlanGate.CallBelonging.FORBIDDEN, m.getValue("c1").belonging)
+    }
+
+    @Test fun `依赖 id 不存在时保守阻断`() {
+        val p = plan(step("订票", deps = listOf("不存在的依赖"), tool = "book_flight"))
+        val m = PlanGate.callMapping(p, listOf(call("c1", "book_flight")))
+        assertEquals(PlanGate.CallBelonging.FORBIDDEN, m.getValue("c1").belonging)
+    }
+
+    @Test fun `depsSatisfied 只有全部 DONE 才算满足`() {
+        val p = plan(
+            step("a", status = PlanStepStatus.DONE),
+            step("b", status = PlanStepStatus.DONE),
+            step("c", deps = listOf("a", "b")),
+        )
+        assertTrue(PlanGate.depsSatisfied(p, p.stepById.getValue("c")))
+        // 把 b 变回 RUNNING → 不再满足
+        val p2 = p.copy(steps = p.steps.map { st ->
+            if (st.id == "b") st.copy(status = PlanStepStatus.RUNNING) else st
+        })
+        assertFalse(PlanGate.depsSatisfied(p2, p2.stepById.getValue("c")))
     }
 
     @Test fun `无法匹配的新步骤不继承任何旧状态`() {

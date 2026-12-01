@@ -647,16 +647,17 @@ class AgentLoop(
             if (calls.size > MAX_CALLS_PER_TURN) {
                 store.appendStep(note(taskId, "模型一次给了 ${calls.size} 个调用，本轮只执行前 $MAX_CALLS_PER_TURN 个，其余记为未执行。"))
             }
-            // ---- 批次3 二轮：计划门禁（**程序层强制**，每条调用独立关联） ----
-            // 1) 依赖已满足的步骤标 READY 并落库；
+            // ---- 批次3 三轮：计划门禁（**程序层强制**，每条调用独立关联） ----
+            // 1) 先做一次 markReady（依赖满足 → READY）；
             // 2) 每条调用独立关联（PlanGate.callMapping）：FORBIDDEN → 不执行并记账；
-            //    MATCHED → 属于该步骤，执行后按真实结果同步该步骤状态；
-            //    UNPLANNED → 计划外调用，放行但 PolicyEngine/Approval 照常约束。
-            val planForTurn = store.getPlan(taskId)
-            val association = if (planForTurn != null && planForTurn.status.runnable && planForTurn.steps.isNotEmpty()) {
-                val ready = PlanGate.markReady(planForTurn, clock())
-                if (ready != planForTurn) store.setPlan(taskId, ready)
-                PlanGate.callMapping(ready, calls)
+            //    MATCHED → 属于该步骤；UNPLANNED → 计划外调用，放行但 Policy/Approval 照常。
+            val initialPlan = store.getPlan(taskId)
+            if (initialPlan != null && initialPlan.status.runnable && initialPlan.steps.isNotEmpty()) {
+                val ready = PlanGate.markReady(initialPlan, clock())
+                if (ready != initialPlan) store.setPlan(taskId, ready)
+            }
+            val initialAssociation = if (initialPlan != null && initialPlan.steps.isNotEmpty()) {
+                PlanGate.callMapping(store.getPlan(taskId) ?: initialPlan, calls)
             } else emptyMap()
 
             for ((index, call) in calls.withIndex()) {
@@ -665,47 +666,72 @@ class AgentLoop(
                     store.appendStep(toolStep(taskId, call, ToolResult.fail("本轮调用数超限，未执行"), 0))
                     continue
                 }
-                val assoc = association[call.id]
+                // 三轮 P1：**每条调用基于最新计划重新关联** —— 前面的步骤完成后，
+                // 后续调用的归属（可执行/被阻断）按真实状态判定，不吃初始快照。
+                val freshForAssoc = store.getPlan(taskId) ?: initialPlan
+                val assoc = if (freshForAssoc != null && freshForAssoc.steps.isNotEmpty()) {
+                    PlanGate.callMapping(freshForAssoc, listOf(call))[call.id]
+                } else initialAssociation[call.id]
                 when (assoc?.belonging) {
                     PlanGate.CallBelonging.FORBIDDEN -> {
                         // 依赖未满足 / 已完成 / 已失败 → 不执行，记账让模型能看到并调整
-                        store.appendStep(toolStep(taskId, call, ToolResult.fail("计划依赖未满足：${assoc.reason()}"), 0))
-                        store.appendStep(note(taskId, "已按计划阻断 ${call.name}：${assoc.reason()}"))
+                        val why = assoc.reason()
+                        val blocked2 = ToolResult.fail("计划依赖未满足：$why")
+                        store.appendStep(toolStep(taskId, call, blocked2, 0))
+                        store.appendStep(note(taskId, "已按计划阻断 ${call.name}：$why"))
+                        // 步骤若因依赖未满足而挂着 RUNNING（上次异常残留）→ 回落 READY，
+                        // 不让 FORBIDDEN 调用把一个"正在跑"的步骤永久卡住
+                        runCatching {
+                            store.getPlan(taskId)?.let { pl ->
+                                if (pl.steps.any { it.status == PlanStepStatus.RUNNING }) {
+                                    store.setPlan(taskId, PlanGate.recoverRunning(pl, clock()))
+                                }
+                            }
+                        }
                     }
                     PlanGate.CallBelonging.MATCHED -> {
-                        // 属于计划步骤：执行前把该步骤标 RUNNING（落库）
-                        store.setPlan(taskId, PlanGate.startStep(planForTurn!!, assoc.stepId!!, clock()))
-                        when (val r = processCall(current, call, remaining)) {
-                            is CallResult.Suspended -> return r.outcome
-                            is CallResult.Cancelled -> return cancelled(taskId)
-                            is CallResult.Continue -> Unit
+                        // 三轮 P1：**每次处理前从 store 取最新计划** —— 不再共用过期的
+                        // planForTurn，避免前一个调用的 DONE 被后一个调用的 startStep 覆盖。
+                        val fresh = store.getPlan(taskId) ?: return fail(
+                            current, "计划丢失，无法继续执行",
+                        )
+                        // 执行前重新核验依赖（READY 也不算满足，必须全 DONE）
+                        val step = PlanGate.runningStepForTool(fresh, call.name)
+                            ?: fresh.steps.firstOrNull { it.id == assoc.stepId }
+                        if (step == null || !PlanGate.depsSatisfied(fresh, step)) {
+                            val why = "计划里的「${assoc.stepId?.let { id -> fresh.stepById[id]?.title } ?: "?"}」前置步骤还没完成，不能执行"
+                            val depBlocked = ToolResult.fail("计划依赖未满足：$why")
+                            store.appendStep(toolStep(taskId, call, depBlocked, 0))
+                            store.appendStep(note(taskId, "已按计划阻断 ${call.name}：$why"))
+                        } else {
+                            // 执行前把该步骤标 RUNNING（落库）
+                            store.setPlan(taskId, PlanGate.startStep(fresh, step.id, clock()))
+                            when (val r = processCall(current, call, remaining)) {
+                                is CallResult.Suspended -> return r.outcome
+                                is CallResult.Cancelled -> return cancelled(taskId)
+                                is CallResult.Continue -> {
+                            current = r.task
+                            // 三轮 P1：用**本次调用的真实结果**同步该步骤状态
+                            // （拒绝/参数错/未知工具/执行失败都走这里，步骤不会永久 RUNNING）
+                            runCatching {
+                                val pl = store.getPlan(taskId)
+                                if (pl != null) {
+                                    store.setPlan(
+                                        taskId,
+                                        PlanGate.syncStepFromResult(pl, call, r.result, clock()),
+                                    )
+                                }
+                            }.onFailure { Log.w("zhuli.agent.plan", "step status sync failed", it) }
                         }
                         current = store.get(taskId) ?: current
-                        // 二轮 P1：工具结果 → **该步骤**状态（只认 toolHint 精确命中且 RUNNING 的步骤）
-                        runCatching {
-                            val pl = store.getPlan(taskId)
-                            if (pl != null) {
-                                val last = store.steps(taskId).lastOrNull()
-                                store.setPlan(
-                                    taskId,
-                                    PlanGate.syncStepFromCall(
-                                        pl, call.name,
-                                        ok = last?.ok ?: false,
-                                        result = last?.content?.take(400).orEmpty(),
-                                        now = clock(),
-                                    ),
-                                )
-                            }
-                        }.onFailure { Log.w("zhuli.agent.plan", "step status sync failed", it) }
                     }
                     else -> {
                         // UNPLANNED / null：无计划时所有调用都走这里（旧行为完全保留）
                         when (val r = processCall(current, call, remaining)) {
                             is CallResult.Suspended -> return r.outcome
                             is CallResult.Cancelled -> return cancelled(taskId)
-                            is CallResult.Continue -> Unit
+                            is CallResult.Continue -> current = r.task
                         }
-                        current = store.get(taskId) ?: current
                     }
                 }
                 val stoppedByCall = checkStop(current, taskId, started)
@@ -715,7 +741,8 @@ class AgentLoop(
     }
 
     private sealed interface CallResult {
-        data class Continue(val task: AgentTask) : CallResult
+        /** 本次调用已处理；[result] 是**本次调用**的真实结果（供计划步骤状态同步，不用 lastOrNull）。 */
+        data class Continue(val task: AgentTask, val result: ToolResult) : CallResult
         data class Suspended(val outcome: RunOutcome.Suspended) : CallResult
         data object Cancelled : CallResult
     }
@@ -730,14 +757,16 @@ class AgentLoop(
         val taskId = task.id
         val tool = tools.get(call.name)
         if (tool == null) {
-            store.appendStep(toolStep(taskId, call, ToolResult.fail("未知工具：${call.name}"), 0))
-            return CallResult.Continue(task)
+            val unknown = ToolResult.fail("未知工具：${call.name}")
+            store.appendStep(toolStep(taskId, call, unknown, 0))
+            return CallResult.Continue(store.get(taskId) ?: task, unknown)
         }
         // 校验必须在策略与执行之前：参数错的调用不能碰到副作用，也不能"顺便"过权限。
         ToolArguments.validate(tool.spec, call.arguments)?.let { why ->
-            store.appendStep(toolStep(taskId, call, ToolResult.fail("参数校验失败：$why"), 0))
+            val badArgs = ToolResult.fail("参数校验失败：$why")
+            store.appendStep(toolStep(taskId, call, badArgs, 0))
             onEvent("工具 ${call.name} 参数校验失败：$why")
-            return CallResult.Continue(task)
+            return CallResult.Continue(store.get(taskId) ?: task, badArgs)
         }
         val now = clock()
         val verdict = policy.decide(tool, call.arguments, now)
@@ -745,7 +774,9 @@ class AgentLoop(
         when (verdict.decision) {
             Decision.DENY -> {
                 store.appendStep(note(taskId, "拒绝执行 ${call.name}：${verdict.reason}"))
-                store.appendStep(toolStep(taskId, call, ToolResult.fail("被策略拒绝：${verdict.reason}"), 0))
+                val denied = ToolResult.fail("被策略拒绝：${verdict.reason}")
+                store.appendStep(toolStep(taskId, call, denied, 0))
+                return CallResult.Continue(store.get(taskId) ?: task, denied)
             }
 
             Decision.ASK -> {
@@ -763,26 +794,31 @@ class AgentLoop(
                 }
                 // approved=true 但策略仍要求逐次确认：必须有本次指纹的授权，否则不执行。
                 if (!policy.isAuthorized(fingerprint, now)) {
-                    store.appendStep(toolStep(taskId, call, ToolResult.fail("审批已失效，未执行"), 0))
-                    return CallResult.Continue(task)
+                    val expired = ToolResult.fail("审批已失效，未执行")
+                    store.appendStep(toolStep(taskId, call, expired, 0))
+                    return CallResult.Continue(task, expired)
                 }
                 val result = executeIdempotent(task, tool, call)
                 store.appendStep(toolStep(taskId, call, result, 0))
+                return CallResult.Continue(store.get(taskId) ?: task, result)
             }
 
             Decision.ALLOW -> {
                 // 纵深防御：可能被"同类免问"放行的 WRITE_LOCAL 之外的高风险调用，仍必须有逐次授权。
                 if (tool.risk.rank >= Risk.WRITE_EXTERNAL.rank && !policy.isAuthorized(fingerprint, now)) {
+                    val unauthorized = ToolResult.fail("缺少明确授权，未执行")
                     store.appendStep(note(taskId, "拒绝执行 ${call.name}：高风险操作缺少对应这次参数的授权"))
-                    store.appendStep(toolStep(taskId, call, ToolResult.fail("缺少明确授权，未执行"), 0))
+                    store.appendStep(toolStep(taskId, call, unauthorized, 0))
+                    return CallResult.Continue(store.get(taskId) ?: task, unauthorized)
                 } else {
                     val result = executeIdempotent(task, tool, call)
                     store.appendStep(toolStep(taskId, call, result, 0))
+                    return CallResult.Continue(store.get(taskId) ?: task, result)
                 }
             }
         }
         if (AgentCoordinator.isCancelRequested(taskId)) return CallResult.Cancelled
-        return CallResult.Continue(store.get(taskId) ?: task)
+        return CallResult.Continue(store.get(taskId) ?: task, ToolResult.fail("未处理"))
     }
 
     /**
@@ -866,21 +902,17 @@ class AgentLoop(
         policy.authorize(approval.fingerprint, now)
         if (tool.risk.rank <= Risk.WRITE_LOCAL.rank) policy.grant(tool.op)
 
-        val result = processCall(task, call, emptyList(), approved = true)
-        // 二轮 P1：**审批路径与正常执行共用同一套步骤状态管理** ——
-        // 工具结果（成功/失败/悬挂）同步到计划步骤，绝不出现"工具已执行、步骤还 RUNNING"。
+        val callResult = processCall(task, call, emptyList(), approved = true)
+        // 三轮 P1：**审批路径与正常执行共用同一套步骤状态管理** ——
+        // 用**本次调用的真实结果**同步（不用 lastOrNull，避免旧结果冒充本次）。
+        // 拒绝/参数错/未知工具/执行失败都通过 result 反映，步骤不会永久 RUNNING。
+        val result = (callResult as? CallResult.Continue)?.result ?: ToolResult.ok("")
         runCatching {
             val pl = store.getPlan(taskId)
             if (pl != null) {
-                val last = store.steps(taskId).lastOrNull()
                 store.setPlan(
                     taskId,
-                    PlanGate.syncStepFromCall(
-                        pl, call.name,
-                        ok = last?.ok ?: false,
-                        result = last?.content?.take(400).orEmpty(),
-                        now = clock(),
-                    ),
+                    PlanGate.syncStepFromResult(pl, call, result, clock()),
                 )
             }
         }.onFailure { Log.w("zhuli.agent.plan", "approve step sync failed", it) }
@@ -892,27 +924,25 @@ class AgentLoop(
         // **每个调用独立同步**（二轮 P1：多个调用不能共用一个错误关联）。
         val remaining = CallCodec.decode(approval.remainingCallsJson)
         for (next in remaining) {
-            when (val r = processCall(task, next, emptyList())) {
+            // 先执行并拿**本次真实结果**（不重复调用 —— 一次执行、一次同步）
+            val r = processCall(task, next, emptyList())
+            when (r) {
                 is CallResult.Suspended -> return r.outcome
                 is CallResult.Cancelled -> return cancelled(taskId)
-                is CallResult.Continue -> Unit
+                is CallResult.Continue -> {
+                    task = r.task
+                    runCatching {
+                        val pl = store.getPlan(taskId)
+                        if (pl != null) {
+                            store.setPlan(
+                                taskId,
+                                PlanGate.syncStepFromResult(pl, next, r.result, clock()),
+                            )
+                        }
+                    }.onFailure { Log.w("zhuli.agent.plan", "approve remaining sync failed", it) }
+                }
             }
             task = store.get(taskId) ?: task
-            runCatching {
-                val pl = store.getPlan(taskId)
-                if (pl != null) {
-                    val last = store.steps(taskId).lastOrNull()
-                    store.setPlan(
-                        taskId,
-                        PlanGate.syncStepFromCall(
-                            pl, next.name,
-                            ok = last?.ok ?: false,
-                            result = last?.content?.take(400).orEmpty(),
-                            now = clock(),
-                        ),
-                    )
-                }
-            }.onFailure { Log.w("zhuli.agent.plan", "approve remaining sync failed", it) }
         }
         return runInternal(taskId)
     }
