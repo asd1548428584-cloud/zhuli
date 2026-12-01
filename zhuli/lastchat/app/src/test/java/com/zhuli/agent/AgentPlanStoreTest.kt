@@ -132,7 +132,7 @@ class AgentPlanStoreTest {
         db = InboxDatabase(ctx)
         store = SqlAgentStore(db)
 
-        assertEquals("升级后版本应为 19", 19, userVersion(db.readableDatabase))
+        assertEquals("升级后版本应为 20", 20, userVersion(db.readableDatabase))
         assertTrue(
             "plan_json 列应被真实加上",
             hasColumn(db.readableDatabase, "zhuli_agent_task", "plan_json"),
@@ -166,7 +166,7 @@ class AgentPlanStoreTest {
         db.close()
         db = InboxDatabase(ctx)
         store = SqlAgentStore(db)
-        assertEquals(19, userVersion(db.readableDatabase))
+        assertEquals(20, userVersion(db.readableDatabase))
         assertNotNull("重开后计划仍在", store.getPlan("old1"))
         assertNotNull("重开后旧任务仍在", store.get("old2"))
         db.close()

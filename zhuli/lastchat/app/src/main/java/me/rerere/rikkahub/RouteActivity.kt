@@ -1373,6 +1373,7 @@ class RouteActivity : ComponentActivity() {
                             onBrief = { navBackStack.navigate(Screen.ZhuliDailyBrief) },
                             onMemory = { navBackStack.navigate(Screen.ZhuliMemory) },
                             onTasks = { navBackStack.navigate(Screen.ZhuliTasks) },
+                            onDiagnostics = { navBackStack.navigate(Screen.ZhuliDiagnostics) },
                         )
                     }
 
@@ -1403,6 +1404,10 @@ class RouteActivity : ComponentActivity() {
 
                     composable<Screen.ZhuliTasks> {
                         com.zhuli.bridge.ZhuliTaskScreen()
+                    }
+
+                    composable<Screen.ZhuliDiagnostics> {
+                        com.zhuli.bridge.ZhuliDiagnosticsScreen()
                     }
 
                     composable<Screen.SettingAndroidIntegration> {
@@ -1579,6 +1584,10 @@ sealed interface Screen {
     /** 任务中心：执行步骤、等待确认、恢复 */
     @Serializable
     data object ZhuliTasks : Screen
+
+    /** 问题与运行诊断：本地问题记录、导出与反馈（体验版） */
+    @Serializable
+    data object ZhuliDiagnostics : Screen
 
     @Serializable
     data class SettingSkills(val scrollToSkillId: String? = null) : Screen

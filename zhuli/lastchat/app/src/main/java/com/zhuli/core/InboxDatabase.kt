@@ -122,7 +122,8 @@ open class InboxDatabase(context: Context) :
          * 一批一版本：如果 B1-1B 与 B1-3 共用 17，`onUpgrade` 无法表达
          * "建表做过、迁移没做"这个中间态 —— 升到 17 后 B1-3 再也触发不了 onUpgrade。
          */
-        private const val DB_VERSION = 19
+        // v20（批次5 收尾）：问题与运行诊断表 zhuli_diagnostic（只存元数据 + 脱敏文本）
+        private const val DB_VERSION = 20
 
         const val TABLE = "inbox"
         const val FTS_TABLE = "inbox_fts"
@@ -405,6 +406,7 @@ open class InboxDatabase(context: Context) :
         // 所以这里继续建（空表），等 B4 重写 MemoryRepo 时删掉本行即可 —— 函数已拆好。
         createFactTableV15(db)
         createV16Tables(db)
+        createDiagnosticTable(db)
         // v17（B1-1B）：6 张记忆表 + 15 个索引，新装库直接带唯一索引（表是空的，不会冲突）。
         MemorySchema.createAll(db, withUnique = true)
         // B1-3：新装库按设备能力直接建记忆 FTS（NONE 档不建任何对象）。
@@ -433,6 +435,12 @@ open class InboxDatabase(context: Context) :
             createSourceTable(db)
             createCoreTablesV15(db)
             createV16Tables(db)
+            // v20 自愈：诊断表缺失就补。表本身不影响其它业务，失败只记日志。
+            try {
+                createDiagnosticTable(db)
+            } catch (t: Throwable) {
+                Log.w(TAG, "v20 诊断表自愈失败（下次打开重试）", t)
+            }
             // v17 自愈：结构缺失就补表 + 普通索引。**不建** zhuli_fact（D-7）。
             try {
                 MemorySchema.ensureStructure(db)
@@ -954,6 +962,21 @@ open class InboxDatabase(context: Context) :
                 Log.i(TAG, "v19 迁移：$TABLE_TASK 加 $COL_T_PLAN 列")
             }
         }
+        // v19→v20（批次5 收尾）：问题与运行诊断表。纯增量建表，不动任何存量行。
+        // CREATE TABLE IF NOT EXISTS 保证迁移中断重跑幂等；失败由 onUpgrade 整体回滚。
+        if (oldVersion < 20 && newVersion >= 20) {
+            createDiagnosticTable(db)
+        }
+    }
+
+    /**
+     * v20：诊断表（定义统一放在 DiagnosticStore，onCreate / onUpgrade / onOpen 三处复用）。
+     * 这里**不吞异常**：onCreate / onUpgrade 路径上建表失败必须让库创建/迁移整体失败回滚；
+     * onOpen 自愈路径的调用方自己包 try-catch，避免让整个库打不开。
+     */
+    private fun createDiagnosticTable(db: SQLiteDatabase) {
+        db.execSQL(DiagnosticStore.createTableSql())
+        DiagnosticStore.createIndexes(db)
     }
 
     /**

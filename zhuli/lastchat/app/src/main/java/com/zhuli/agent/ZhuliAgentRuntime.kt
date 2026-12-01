@@ -2,6 +2,7 @@ package com.zhuli.agent
 
 import android.content.Context
 import com.zhuli.bridge.ZhuliPersonaBootstrap
+import com.zhuli.core.DiagnosticStore
 import com.zhuli.core.InboxDatabase
 import com.zhuli.memory.GemmaEmbeddingProvider
 import com.zhuli.memory.HashEmbeddingProvider
@@ -96,9 +97,27 @@ object ZhuliAgentRuntime : KoinComponent {
                 }
                 built.text
             }
+            // [批次5 收尾] 关键失败事件 → 诊断记录。只挑失败类事件，避免每条普通操作刷屏；
+            // 事件文本经 DiagnosticStore.sanitize 双脱敏，绝不写进主流程异常路径。
+            fun agentEvent(msg: String) {
+                com.zhuli.core.ZhuliLog.i("zhuli.agent", msg)
+                val kind = when {
+                    msg.startsWith("任务失败") -> DiagnosticStore.Event(
+                        module = "agent", kind = "AGENT_TASK_FAILED",
+                        message = msg, level = DiagnosticStore.Level.ERROR)
+                    msg.contains("规划异常") -> DiagnosticStore.Event(
+                        module = "agent", kind = "AGENT_PLAN_ERROR",
+                        message = msg, level = DiagnosticStore.Level.WARN)
+                    msg.contains("参数校验失败") -> DiagnosticStore.Event(
+                        module = "agent", kind = "AGENT_TOOL_ARG_INVALID",
+                        message = msg, level = DiagnosticStore.Level.WARN)
+                    else -> return
+                }
+                runCatching { DiagnosticStore.report(app, kind) }
+            }
             _loop = AgentLoop(
                 router = _router, tools = _tools, store = _store, policy = PolicyEngine(),
-                onEvent = { msg -> com.zhuli.core.ZhuliLog.i("zhuli.agent", msg) },
+                onEvent = { msg -> agentEvent(msg) },
                 memoryContext = memoryCtx,
                 // 批次3：规划器（云端/本地路由生成步骤）
                 planner = PlanSolver(router = _router, clock = { System.currentTimeMillis() }),

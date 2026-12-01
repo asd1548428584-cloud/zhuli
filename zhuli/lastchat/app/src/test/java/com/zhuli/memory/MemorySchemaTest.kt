@@ -77,7 +77,7 @@ class MemorySchemaTest {
         assertEquals("过渡期 fact 必须是空表", 0, count(r, "zhuli_fact"))
         assertFalse("新装库不得建 zhuli_fact_v1", tableExists(r, "zhuli_fact_v1"))
 
-        assertEquals("新装库版本应为 19", 19, userVersion(r))
+        assertEquals("新装库版本应为 20", 20, userVersion(r))
         // 新装库的核心表也要在（D-7 拆分不能把 B 组表一起弄丢）
         for (t in listOf("zhuli_entity", "zhuli_agent_task", "zhuli_agent_step", "zhuli_fact_vec")) {
             assertTrue("新装库缺核心表：$t", tableExists(r, t))
@@ -136,7 +136,7 @@ class MemorySchemaTest {
         val upgraded = InboxDatabase(ctx)
         val r = upgraded.readableDatabase
 
-        assertEquals("升级后版本应为 19", 19, userVersion(r))
+        assertEquals("升级后版本应为 20", 20, userVersion(r))
         for (t in MemorySchema.BASE_TABLES) {
             assertTrue("升级库缺表：$t", tableExists(r, t))
         }
@@ -251,7 +251,7 @@ class MemorySchemaTest {
             val again = InboxDatabase(ctx)
             val r = again.readableDatabase
             assertEquals("第 ${it + 2} 次打开后对象数量变了", baseline, objectCount(r))
-            assertEquals(19, userVersion(r))
+            assertEquals(20, userVersion(r))
             again.close()
         }
         assertTrue("基线对象数应大于 6", baseline > 6)

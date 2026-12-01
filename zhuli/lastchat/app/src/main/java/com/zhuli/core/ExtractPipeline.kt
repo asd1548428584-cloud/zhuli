@@ -106,7 +106,18 @@ object ExtractPipeline {
                                 drafts, com.zhuli.memory.SourceType.INBOX, rec.id, System.currentTimeMillis()
                             )
                         }
-                    }.onFailure { Log.w(TAG, "memory ingest failed id=${rec.id}", it) }
+                    }.onFailure { t ->
+                        Log.w(TAG, "memory ingest failed id=${rec.id}", t)
+                        // [批次5 收尾] 记忆写入失败 → 诊断。message 不带正文，堆栈由 DiagnosticStore 脱敏
+                        runCatching {
+                            DiagnosticStore.report(app, DiagnosticStore.Event(
+                                module = "memory", kind = "MEMORY_INGEST_FAILED",
+                                message = "记忆写入失败（记录 #${rec.id}）",
+                                level = DiagnosticStore.Level.ERROR, throwable = t,
+                                refId = "inbox#${rec.id}",
+                            ))
+                        }
+                    }
                     // 第 7 步：像交易的带金额行同时入账（UNIQUE(inbox_id) 幂等，重复扫描不会重复记）
                     if (f.amount > 0) {
                         try {
@@ -133,7 +144,16 @@ object ExtractPipeline {
     fun trigger(context: Context, onDone: ((Int) -> Unit)? = null) {
         val app = context.applicationContext
         io.execute {
-            val n = try { run(app) } catch (t: Throwable) { Log.e(TAG, "run failed", t); 0 }
+            val n = try { run(app) } catch (t: Throwable) {
+                Log.e(TAG, "run failed", t)
+                runCatching {
+                    DiagnosticStore.report(app, DiagnosticStore.Event(
+                        module = "memory", kind = "EXTRACT_RUN_FAILED",
+                        message = "提取流水线运行失败", throwable = t,
+                    ))
+                }
+                0
+            }
             // 提取完立即排提醒（第 5 步）：否则新消息要等下次开 App 才会建闹钟
             if (n > 0) {
                 try { ReminderEngine.scan(app) } catch (t: Throwable) { Log.e(TAG, "reminder scan failed", t) }

@@ -96,7 +96,15 @@ class LastChatApp : Application(), SingletonImageLoader.Factory {
             modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
         }
         SingletonImageLoader.setSafe(this)
+        // [批次5 收尾] 崩溃恢复记录：先装本层，再装 Haze guard（后者在最外层）。
+        // 链：Haze guard → CrashRecovery → 系统默认；本层记完必委托，绝不吞异常。
+        runCatching { com.zhuli.core.CrashRecovery.install(this) }
         installHazeDetachedCoordinateCrashGuard()
+        // 上次异常退出的标记在 DB/Koin 就绪后补记进诊断表，放 IO 不阻塞首帧
+        get<AppScope>().launch(Dispatchers.IO) {
+            runCatching { com.zhuli.core.CrashRecovery.recoverIfNeeded(this@LastChatApp) }
+                .onFailure { Log.w(TAG, "crash recover failed", it) }
+        }
         val searchHttpClient = get<PlatformHttpClient>(named(SEARCH_PLATFORM_HTTP_CLIENT))
         SearchService.installPlatformHttpClient(searchHttpClient)
         SearchService.installBingSearchClient(AndroidBingSearchClient(searchHttpClient))

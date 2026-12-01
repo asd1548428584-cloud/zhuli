@@ -90,7 +90,7 @@ class MemorySchemaUpgradeTest {
         val upgraded = openHelper()
         val r = upgraded.readableDatabase
 
-        assertEquals("升级后版本应为 19", 19, userVersion(r))
+        assertEquals("升级后版本应为 20", 20, userVersion(r))
 
         for (t in v16Tables) {
             val actual = if (t == "zhuli_fact") "zhuli_fact_v1" else t
@@ -329,11 +329,11 @@ class MemorySchemaUpgradeTest {
     fun `升级成功后版本由 helper 正常推进到 17`() {
         buildFullV16Db()
         val upgraded = openHelper()
-        assertEquals(19, userVersion(upgraded.readableDatabase))
+        assertEquals(20, userVersion(upgraded.readableDatabase))
         // 再关再开，版本稳定、不自增
         upgraded.close()
         val again = openHelper()
-        assertEquals(19, userVersion(again.readableDatabase))
+        assertEquals(20, userVersion(again.readableDatabase))
         again.close()
     }
 

@@ -125,7 +125,19 @@ internal class ShareLauncher(private val activity: Activity) {
                 mutex.withLock {
                     val payload = withContext(Dispatchers.IO) {
                         runCatching { resolveSharePayload(activity.applicationContext, raw) }
-                            .onFailure { android.util.Log.w(TAG, "resolve share failed", it) }
+                            .onFailure { t ->
+                                android.util.Log.w(TAG, "resolve share failed", t)
+                                runCatching {
+                                    com.zhuli.core.DiagnosticStore.report(
+                                        activity.applicationContext,
+                                        com.zhuli.core.DiagnosticStore.Event(
+                                            module = "share", kind = "SHARE_ATTACHMENT_FAILED",
+                                            message = "分享附件解析失败", throwable = t,
+                                            level = com.zhuli.core.DiagnosticStore.Level.WARN,
+                                        ),
+                                    )
+                                }
+                            }
                             .getOrNull()
                     }
                     if (payload == null || !payload.hasContent()) {
@@ -146,6 +158,15 @@ internal class ShareLauncher(private val activity: Activity) {
                 throw e
             } catch (t: Throwable) {
                 android.util.Log.e(TAG, "open chat failed", t)
+                runCatching {
+                    com.zhuli.core.DiagnosticStore.report(
+                        activity.applicationContext,
+                        com.zhuli.core.DiagnosticStore.Event(
+                            module = "share", kind = "SHARE_OPEN_CHAT_FAILED",
+                            message = "分享后打开聊天失败", throwable = t,
+                        ),
+                    )
+                }
             } finally {
                 if (pending.decrementAndGet() == 0) {
                     // 回到主线程再回调，避免在锁内做 finish 之类的生命周期动作。

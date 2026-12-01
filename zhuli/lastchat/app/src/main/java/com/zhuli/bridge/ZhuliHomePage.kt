@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Layers
@@ -63,6 +64,7 @@ fun ZhuliHomeScreen(
     onBrief: () -> Unit,
     onMemory: () -> Unit,
     onTasks: () -> Unit,
+    onDiagnostics: () -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -195,6 +197,16 @@ fun ZhuliHomeScreen(
                         tone = ZhuliTone.NEUTRAL,
                     )
                 }
+            }
+            item {
+                ZhuliActionTile(
+                    icon = Icons.Rounded.BugReport,
+                    title = "问题与运行诊断",
+                    subtitle = "本地故障记录、反馈与诊断报告导出",
+                    onClick = onDiagnostics,
+                    modifier = Modifier.fillMaxWidth(),
+                    tone = ZhuliTone.WARN,
+                )
             }
 
             val junk = d?.junkCount ?: 0
